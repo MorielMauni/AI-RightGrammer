@@ -1,7 +1,27 @@
 (function (root) {
   "use strict";
 
-  const ALLOWED_INPUT_TYPES = new Set(["text", "search", "email"]);
+  const ALLOWED_INPUT_TYPES = new Set(["text", "search", "email", "url"]);
+  const NON_TEXT_INPUT_TYPES = new Set([
+    "password",
+    "hidden",
+    "number",
+    "range",
+    "date",
+    "time",
+    "datetime-local",
+    "month",
+    "week",
+    "color",
+    "file",
+    "checkbox",
+    "radio",
+    "submit",
+    "reset",
+    "button",
+    "image",
+    "tel",
+  ]);
   const SKIPPED_AUTOCOMPLETE = new Set([
     "username",
     "current-password",
@@ -12,6 +32,8 @@
   ]);
   const CODE_EDITOR_SELECTOR =
     ".monaco-editor, .CodeMirror, .cm-editor, .ace_editor";
+
+  const EDITABLE_CE_VALUES = new Set(["", "true", "plaintext-only"]);
 
   const BLOCK_TAGS = new Set([
     "DIV",
@@ -35,15 +57,48 @@
   const SKIPPED_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "SVG"]);
 
   /**
+   * Walk up DOM ancestors including across ShadowRoot host boundaries.
+   */
+  function closestAcrossShadow(node, selector) {
+    let curr = node;
+    while (curr) {
+      if (curr.nodeType === 1 && typeof curr.matches === "function") {
+        if (curr.matches(selector)) return curr;
+      }
+      if (curr.parentElement) {
+        curr = curr.parentElement;
+      } else {
+        const rootNode =
+          typeof curr.getRootNode === "function" ? curr.getRootNode() : null;
+        curr = rootNode && rootNode.host ? rootNode.host : null;
+      }
+    }
+    return null;
+  }
+
+  function isElementContentEditable(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.isContentEditable) return true;
+    if (typeof el.getAttribute === "function") {
+      const attr = el.getAttribute("contenteditable");
+      if (attr !== null) {
+        return EDITABLE_CE_VALUES.has(String(attr).trim().toLowerCase());
+      }
+    }
+    return false;
+  }
+
+  /**
    * Resolve an element or child node to its editable root (<textarea>,
-   * text-like <input>, or root contenteditable container), or null if ineligible.
+   * text-like <input>, root contenteditable container, or designMode body),
+   * or null if ineligible.
    */
   function getEditableRoot(node) {
     if (!node) return null;
     const el = node.nodeType === 3 ? node.parentElement : node;
     if (!el || el.nodeType !== 1) return null;
 
-    if (typeof el.closest === "function" && el.closest(CODE_EDITOR_SELECTOR)) {
+    if (closestAcrossShadow(el, CODE_EDITOR_SELECTOR)) {
       return null;
     }
 
@@ -60,7 +115,7 @@
         el.type ||
         "text";
       const normalizedType = String(typeAttr).trim().toLowerCase();
-      if (!ALLOWED_INPUT_TYPES.has(normalizedType)) return null;
+      if (NON_TEXT_INPUT_TYPES.has(normalizedType)) return null;
 
       const autocomplete = String(
         (typeof el.getAttribute === "function" &&
@@ -75,9 +130,12 @@
       return el;
     }
 
-    if (el.isContentEditable) {
+    if (isElementContentEditable(el)) {
       let curr = el;
-      while (curr.parentElement && curr.parentElement.isContentEditable) {
+      while (
+        curr.parentElement &&
+        isElementContentEditable(curr.parentElement)
+      ) {
         curr = curr.parentElement;
       }
       if (
@@ -86,13 +144,14 @@
       ) {
         return null;
       }
-      if (
-        typeof curr.closest === "function" &&
-        curr.closest(CODE_EDITOR_SELECTOR)
-      ) {
+      if (closestAcrossShadow(curr, CODE_EDITOR_SELECTOR)) {
         return null;
       }
       return curr;
+    }
+
+    if (el.ownerDocument && el.ownerDocument.designMode === "on") {
+      return el.ownerDocument.body || el;
     }
 
     return null;
@@ -390,7 +449,9 @@
 
   const exported = {
     ALLOWED_INPUT_TYPES,
+    NON_TEXT_INPUT_TYPES,
     SKIPPED_AUTOCOMPLETE,
+    closestAcrossShadow,
     getEditableRoot,
     makeIgnoreKey,
     normalizeMatches,

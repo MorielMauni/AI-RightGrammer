@@ -123,6 +123,51 @@
           <p>She don't know wether the meeting starts at noon or later.</p>
         </div>
       </section>
+
+      <section class="card">
+        <h2>4. Hebrew (עברית) Spelling &amp; Grammar (RTL)</h2>
+        <p class="hint">Switch language to <strong>Hebrew (עברית)</strong> or <strong>Auto-detect</strong> in the toolbar popup to test Hebrew.</p>
+        <textarea dir="rtl" lang="he" spellcheck="false">שלומ חברים! אני יבוא מחר לבדוק את המחשפ החדש של שתי ילדים בגלל שהוא עובד מצוין.</textarea>
+      </section>
+
+      <section class="card">
+        <h2>5. Shadow DOM Post Composer (LinkedIn-style Simulation)</h2>
+        <p class="hint">Renders a <code>contenteditable</code> editor inside an open ShadowRoot to verify Shadow DOM event &amp; selection handling.</p>
+        <div id="shadow-composer-host"></div>
+      </section>
     </div>
+
+    <script>
+      (function () {
+        const host = document.getElementById("shadow-composer-host");
+        if (!host || !host.attachShadow) return;
+        const shadow = host.attachShadow({ mode: "open" });
+        shadow.innerHTML = `
+          <style>
+            .shadow-editor {
+              width: 100%;
+              min-height: 100px;
+              padding: 12px 14px;
+              border: 1px solid #cbd5e1;
+              border-radius: 10px;
+              font-family: inherit;
+              font-size: 15px;
+              line-height: 1.6;
+              color: #0f172a;
+              background: #ffffff;
+              outline: none;
+              box-sizing: border-box;
+            }
+            .shadow-editor:focus {
+              border-color: #4f46e5;
+              box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12);
+            }
+          </style>
+          <div class="shadow-editor" contenteditable="true" role="textbox" spellcheck="false">
+            Excited to share my new post! I recieve lots of great feedbak from the comunity.
+          </div>
+        `;
+      })();
+    </script>
   </body>
 </html>

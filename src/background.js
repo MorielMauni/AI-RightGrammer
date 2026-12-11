@@ -1,15 +1,42 @@
-/* global chrome, importScripts */
-importScripts("text-utils.js");
+/* global chrome, importScripts, DecompressionStream, Response */
+importScripts("text-utils.js", "hebrew-engine.js");
 
 const LANGUAGETOOL_URL = "https://api.languagetool.org/v2/check";
 const DICTIONARY_URL = "https://api.dictionaryapi.dev/api/v2/entries/en/";
+const HEBREW_WIKTIONARY_URL = "https://he.wiktionary.org/w/api.php";
 const MAX_CHECK_LENGTH = 15000;
 const GRAMMAR_CACHE_LIMIT = 100;
 const DICT_CACHE_LIMIT = 300;
 const SINGLE_WORD_RE = /^[a-zA-Z][a-zA-Z'-]{0,38}$/;
+const HEBREW_WORD_RE = /^[\u05D0-\u05EA][\u05D0-\u05EA"'\u05F3\u05F4-]{0,30}$/;
+const HAS_HEBREW_RE = /[\u0590-\u05FF]/;
+const HAS_NON_HEBREW_LETTERS_RE = /[A-Za-z\u00C0-\u024F\u0400-\u04FF]/;
 
 const grammarCache = new Map();
 const dictCache = new Map();
+
+let hebrewCheckerPromise = null;
+
+async function getHebrewChecker() {
+  if (!hebrewCheckerPromise) {
+    hebrewCheckerPromise = (async () => {
+      const [affRes, dicGzRes] = await Promise.all([
+        fetch(chrome.runtime.getURL("data/he_IL.aff")),
+        fetch(chrome.runtime.getURL("data/he_IL.dic.gz")),
+      ]);
+      const affText = await affRes.text();
+      const decompressedStream = dicGzRes.body.pipeThrough(
+        new DecompressionStream("gzip")
+      );
+      const dicText = await new Response(decompressedStream).text();
+      return self.RightGrammerHebrew.createHebrewChecker(affText, dicText);
+    })().catch((err) => {
+      hebrewCheckerPromise = null;
+      throw err;
+    });
+  }
+  return hebrewCheckerPromise;
+}
 
 function setLruCache(cache, key, value, limit) {
   if (cache.has(key)) {
@@ -55,6 +82,40 @@ chrome.runtime.onInstalled.addListener(async () => {
   }
 });
 
+async function fetchLanguageTool(text, language) {
+  const body = new URLSearchParams({
+    text,
+    language,
+  }).toString();
+
+  const response = await fetch(LANGUAGETOOL_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Accept: "application/json",
+    },
+    body,
+  });
+
+  if (!response.ok) {
+    return {
+      ok: false,
+      status: response.status,
+      error:
+        response.status === 429
+          ? "Rate limit reached, pausing briefly"
+          : "Grammar service unavailable",
+    };
+  }
+
+  const data = await response.json();
+  return {
+    ok: true,
+    matches: Array.isArray(data.matches) ? data.matches : [],
+    detectedLanguage: data.language?.detectedLanguage?.code || null,
+  };
+}
+
 async function handleCheckGrammar(payload) {
   const rawText = typeof payload?.text === "string" ? payload.text : "";
   if (!rawText.trim()) {
@@ -74,37 +135,61 @@ async function handleCheckGrammar(payload) {
   }
 
   try {
-    const body = new URLSearchParams({
-      text,
-      language,
-    }).toString();
+    const hasHebrew = HAS_HEBREW_RE.test(text);
 
-    const response = await fetch(LANGUAGETOOL_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        Accept: "application/json",
-      },
-      body,
-    });
-
-    if (!response.ok) {
-      return {
-        ok: false,
-        status: response.status,
-        error:
-          response.status === 429
-            ? "Rate limit reached, pausing briefly"
-            : "Grammar service unavailable",
+    if (language === "he") {
+      const checker = await getHebrewChecker();
+      const result = {
+        matches: checker.checkText(text),
+        detectedLanguage: "he",
       };
+      setLruCache(grammarCache, cacheKey, result, GRAMMAR_CACHE_LIMIT);
+      return { ok: true, ...result };
     }
 
-    const data = await response.json();
-    const result = {
-      matches: Array.isArray(data.matches) ? data.matches : [],
-      detectedLanguage: data.language?.detectedLanguage?.code || null,
-    };
+    if (language === "auto" && hasHebrew) {
+      const hasOtherLetters = HAS_NON_HEBREW_LETTERS_RE.test(text);
+      const checkerPromise = getHebrewChecker().then((c) => c.checkText(text));
 
+      if (!hasOtherLetters) {
+        const result = {
+          matches: await checkerPromise,
+          detectedLanguage: "he",
+        };
+        setLruCache(grammarCache, cacheKey, result, GRAMMAR_CACHE_LIMIT);
+        return { ok: true, ...result };
+      }
+
+      // Mask Hebrew characters with spaces (preserving exact UTF-16 offsets) for LanguageTool
+      const maskedText = text.replace(/[\u0590-\u05FF]/g, " ");
+      const [heMatches, ltRes] = await Promise.all([
+        checkerPromise,
+        fetchLanguageTool(maskedText, "auto").catch(() => ({
+          ok: false,
+          matches: [],
+        })),
+      ]);
+
+      const result = {
+        matches: [
+          ...heMatches,
+          ...(ltRes.ok && Array.isArray(ltRes.matches) ? ltRes.matches : []),
+        ],
+        detectedLanguage: ltRes.detectedLanguage || "he",
+      };
+      setLruCache(grammarCache, cacheKey, result, GRAMMAR_CACHE_LIMIT);
+      return { ok: true, ...result };
+    }
+
+    const ltRes = await fetchLanguageTool(text, language);
+    if (!ltRes.ok) {
+      return ltRes;
+    }
+
+    const result = {
+      matches: ltRes.matches,
+      detectedLanguage: ltRes.detectedLanguage,
+    };
     setLruCache(grammarCache, cacheKey, result, GRAMMAR_CACHE_LIMIT);
     return { ok: true, ...result };
   } catch (err) {
@@ -115,11 +200,24 @@ async function handleCheckGrammar(payload) {
   }
 }
 
+async function fetchHebrewWiktionaryEntry(word) {
+  const url = `${HEBREW_WIKTIONARY_URL}?action=parse&page=${encodeURIComponent(
+    word
+  )}&prop=wikitext&redirects=1&format=json&origin=*`;
+  const response = await fetch(url, {
+    headers: { Accept: "application/json" },
+  });
+  if (!response.ok) return null;
+  const json = await response.json();
+  const wikitext = json?.parse?.wikitext?.["*"];
+  return self.RightGrammerHebrew.parseHebrewWiktionaryWikitext(word, wikitext);
+}
+
 async function handleGetDefinition(payload) {
   const clean = String(payload?.word || "")
     .trim()
     .toLowerCase();
-  if (!clean || !SINGLE_WORD_RE.test(clean)) {
+  if (!clean) {
     return { ok: true, entry: null };
   }
 
@@ -129,6 +227,23 @@ async function handleGetDefinition(payload) {
   }
 
   try {
+    if (HEBREW_WORD_RE.test(clean)) {
+      let entry = await fetchHebrewWiktionaryEntry(clean);
+      if (!entry) {
+        const checker = await getHebrewChecker();
+        const stem = checker.findBaseStem(clean);
+        if (stem && stem !== clean) {
+          entry = await fetchHebrewWiktionaryEntry(stem);
+        }
+      }
+      setLruCache(dictCache, clean, entry, DICT_CACHE_LIMIT);
+      return { ok: true, entry };
+    }
+
+    if (!SINGLE_WORD_RE.test(clean)) {
+      return { ok: true, entry: null };
+    }
+
     const response = await fetch(
       `${DICTIONARY_URL}${encodeURIComponent(clean)}`,
       {

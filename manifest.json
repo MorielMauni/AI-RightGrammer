@@ -9,7 +9,8 @@
   ],
   "host_permissions": [
     "https://api.languagetool.org/*",
-    "https://api.dictionaryapi.dev/*"
+    "https://api.dictionaryapi.dev/*",
+    "https://he.wiktionary.org/*"
   ],
   "background": {
     "service_worker": "src/background.js"
@@ -40,7 +41,9 @@
         "src/content.js"
       ],
       "run_at": "document_idle",
-      "all_frames": true
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true
     }
   ]
 }

@@ -36,6 +36,28 @@
   let lastMouse = { x: -1, y: -1 };
   let isHoveringTooltip = false;
 
+  let activeEditorObserver = null;
+  let observedEl = null;
+  let lastObservedText = "";
+
+  const NAVIGATION_KEYS = new Set([
+    "Shift",
+    "Control",
+    "Alt",
+    "Meta",
+    "CapsLock",
+    "Tab",
+    "Escape",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+  ]);
+
   const MIRROR_STYLE_PROPS = [
     "fontFamily",
     "fontSize",
@@ -60,6 +82,96 @@
     if (!state.enabled) return false;
     const host = window.location.hostname || "";
     return !state.disabledDomains.has(host);
+  }
+
+  function getDeepEventTarget(e) {
+    if (e && typeof e.composedPath === "function") {
+      const path = e.composedPath();
+      if (path && path.length > 0) return path[0];
+    }
+    return e ? e.target : null;
+  }
+
+  function getDeepActiveElement() {
+    let curr = document.activeElement;
+    while (curr && curr.shadowRoot && curr.shadowRoot.activeElement) {
+      curr = curr.shadowRoot.activeElement;
+    }
+    return curr;
+  }
+
+  function getTopLayerHostFor(el) {
+    if (document.fullscreenElement) {
+      return document.fullscreenElement;
+    }
+    let curr = el;
+    while (curr) {
+      if (
+        curr.nodeType === 1 &&
+        curr.tagName &&
+        curr.tagName.toUpperCase() === "DIALOG" &&
+        curr.open
+      ) {
+        try {
+          if (typeof curr.matches === "function" && curr.matches(":modal")) {
+            return curr;
+          }
+        } catch {
+          return curr;
+        }
+      }
+      if (curr.parentElement) {
+        curr = curr.parentElement;
+      } else {
+        const rootNode =
+          typeof curr.getRootNode === "function" ? curr.getRootNode() : null;
+        curr = rootNode && rootNode.host ? rootNode.host : null;
+      }
+    }
+    return document.documentElement || document.body;
+  }
+
+  function ensureOverlayMount(targetEl) {
+    ensureOverlay();
+    const desiredHost = getTopLayerHostFor(targetEl || getDeepActiveElement());
+    if (desiredHost && shadowHost.parentNode !== desiredHost) {
+      desiredHost.appendChild(shadowHost);
+    }
+  }
+
+  function attachEditorObserver(el) {
+    if (!el || el === observedEl) return;
+    if (activeEditorObserver) {
+      activeEditorObserver.disconnect();
+      activeEditorObserver = null;
+    }
+    observedEl = el;
+    const tag = (el.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA") return;
+
+    lastObservedText = getElementText(el);
+    activeEditorObserver = new MutationObserver(() => {
+      if (!isSiteActive() || !el.isConnected) return;
+      const currentText = getElementText(el);
+      if (currentText === lastObservedText) return;
+      lastObservedText = currentText;
+
+      const entry = getOrCreateEntry(el);
+      entry.matches = [];
+      entry.rects = [];
+      if (activeTooltip && activeTooltip.element === el) {
+        hideTooltip();
+      } else {
+        renderAllHighlights();
+      }
+      scheduleCheck(el, DEBOUNCE_MS);
+    });
+
+    activeEditorObserver.observe(el, {
+      characterData: true,
+      childList: true,
+      subtree: true,
+    });
   }
 
   function ensureOverlay() {
@@ -284,6 +396,7 @@
 
     tooltipEl = document.createElement("div");
     tooltipEl.className = "rg-tooltip";
+    tooltipEl.setAttribute("dir", "auto");
     tooltipEl.hidden = true;
 
     // Critical: prevent blurring the active input/editor when clicking inside tooltip
@@ -482,7 +595,7 @@
   }
 
   function renderAllHighlights() {
-    ensureOverlay();
+    ensureOverlayMount();
 
     if (!isSiteActive()) {
       highlightsLayer.replaceChildren();
@@ -703,12 +816,14 @@
     // Dictionary preview box (populated asynchronously)
     const dictBox = document.createElement("div");
     dictBox.className = "rg-dict-box";
+    dictBox.setAttribute("dir", "auto");
     dictBox.hidden = true;
 
     // Suggestions pills
     if (match.suggestions && match.suggestions.length > 0) {
       const sugWrap = document.createElement("div");
       sugWrap.className = "rg-suggestions";
+      sugWrap.setAttribute("dir", "auto");
 
       match.suggestions.forEach((suggestion, idx) => {
         const pill = document.createElement("button");
@@ -738,6 +853,7 @@
     // Grammar / spelling explanation
     const reason = document.createElement("div");
     reason.className = "rg-reason";
+    reason.setAttribute("dir", "auto");
     reason.textContent = match.message;
     tooltipEl.appendChild(reason);
 
@@ -879,10 +995,25 @@
       range.setStart(pts.startNode, pts.startOffset);
       range.setEnd(pts.endNode, pts.endOffset);
 
-      const sel = window.getSelection();
+      const rootNode =
+        typeof el.getRootNode === "function" ? el.getRootNode() : document;
+      const sel =
+        (rootNode && typeof rootNode.getSelection === "function"
+          ? rootNode.getSelection()
+          : null) || window.getSelection();
+
       if (sel) {
-        sel.removeAllRanges();
-        sel.addRange(range);
+        if (typeof sel.setBaseAndExtent === "function") {
+          sel.setBaseAndExtent(
+            pts.startNode,
+            pts.startOffset,
+            pts.endNode,
+            pts.endOffset
+          );
+        } else {
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
       }
 
       let inserted = false;
@@ -892,8 +1023,21 @@
         inserted = false;
       }
 
-      const afterText = Utils.buildTextMap(el).text;
+      let afterText = Utils.buildTextMap(el).text;
       if (!inserted || afterText === text) {
+        el.dispatchEvent(
+          new InputEvent("beforeinput", {
+            bubbles: true,
+            composed: true,
+            cancelable: true,
+            data: replacement,
+            inputType: "insertReplacementText",
+          })
+        );
+        afterText = Utils.buildTextMap(el).text;
+      }
+
+      if (afterText === text) {
         range.deleteContents();
         const textNode = document.createTextNode(replacement);
         range.insertNode(textNode);
@@ -906,15 +1050,17 @@
         el.dispatchEvent(
           new InputEvent("input", {
             bubbles: true,
+            composed: true,
             data: replacement,
             inputType: "insertReplacementText",
           })
         );
       }
 
+      lastObservedText = Utils.buildTextMap(el).text;
       const entry = tracked.get(el);
       if (entry) {
-        entry.text = Utils.buildTextMap(el).text;
+        entry.text = lastObservedText;
         entry.matches = Utils.shiftMatchesAfterEdit(
           entry.matches,
           match.offset,
@@ -1071,21 +1217,41 @@
     });
   }
 
-  function handleFocusIn(e) {
-    if (!isSiteActive()) return;
-    const root = Utils.getEditableRoot(e.target);
-    if (!root) return;
+  function activateEditable(root, delayMs) {
+    if (!root || !isSiteActive()) return;
+    ensureOverlayMount(root);
+    attachEditorObserver(root);
     const text = getElementText(root);
     const entry = tracked.get(root);
     if (text.trim() && (!entry || entry.text !== text)) {
-      scheduleCheck(root, FOCUS_DEBOUNCE_MS);
+      scheduleCheck(root, delayMs);
+    }
+  }
+
+  function handleFocusIn(e) {
+    if (!isSiteActive()) return;
+    const root = Utils.getEditableRoot(getDeepEventTarget(e));
+    if (root) {
+      activateEditable(root, FOCUS_DEBOUNCE_MS);
+    }
+  }
+
+  function handlePointerUp(e) {
+    if (!isSiteActive()) return;
+    const root = Utils.getEditableRoot(getDeepEventTarget(e));
+    if (root) {
+      activateEditable(root, FOCUS_DEBOUNCE_MS);
     }
   }
 
   function handleInput(e) {
     if (!isSiteActive()) return;
-    const root = Utils.getEditableRoot(e.target);
+    const root = Utils.getEditableRoot(getDeepEventTarget(e));
     if (!root) return;
+
+    ensureOverlayMount(root);
+    attachEditorObserver(root);
+    lastObservedText = getElementText(root);
 
     const entry = getOrCreateEntry(root);
     entry.matches = [];
@@ -1098,6 +1264,44 @@
     }
 
     scheduleCheck(root, DEBOUNCE_MS);
+  }
+
+  function handleKeyUp(e) {
+    if (!isSiteActive()) return;
+    if (e.key && NAVIGATION_KEYS.has(e.key)) return;
+    const root = Utils.getEditableRoot(getDeepEventTarget(e));
+    if (!root) return;
+
+    attachEditorObserver(root);
+    const currentText = getElementText(root);
+    const entry = getOrCreateEntry(root);
+    if (currentText !== entry.text && currentText !== lastObservedText) {
+      lastObservedText = currentText;
+      entry.matches = [];
+      entry.rects = [];
+      if (activeTooltip && activeTooltip.element === root) {
+        hideTooltip();
+      } else {
+        renderAllHighlights();
+      }
+      scheduleCheck(root, DEBOUNCE_MS);
+    }
+  }
+
+  function handlePasteCut(e) {
+    if (!isSiteActive()) return;
+    const root = Utils.getEditableRoot(getDeepEventTarget(e));
+    if (!root) return;
+    attachEditorObserver(root);
+    setTimeout(() => {
+      if (!root.isConnected || !isSiteActive()) return;
+      lastObservedText = getElementText(root);
+      const entry = getOrCreateEntry(root);
+      entry.matches = [];
+      entry.rects = [];
+      renderAllHighlights();
+      scheduleCheck(root, 250);
+    }, 30);
   }
 
   function renormalizeAllTracked() {
@@ -1128,10 +1332,11 @@
           );
         }
 
-        if (isSiteActive() && document.activeElement) {
-          const active = Utils.getEditableRoot(document.activeElement);
-          if (active && getElementText(active).trim()) {
-            scheduleCheck(active, FOCUS_DEBOUNCE_MS);
+        const deepActive = getDeepActiveElement();
+        if (isSiteActive() && deepActive) {
+          const active = Utils.getEditableRoot(deepActive);
+          if (active) {
+            activateEditable(active, FOCUS_DEBOUNCE_MS);
           }
         }
       }
@@ -1173,8 +1378,9 @@
         for (const el of tracked.keys()) {
           if (el.isConnected) scheduleCheck(el, 80);
         }
-        if (document.activeElement) {
-          const active = Utils.getEditableRoot(document.activeElement);
+        const deepActive = getDeepActiveElement();
+        if (deepActive) {
+          const active = Utils.getEditableRoot(deepActive);
           if (active) scheduleCheck(active, 80);
         }
       } else if (shouldRenormalize) {
@@ -1185,6 +1391,10 @@
 
   document.addEventListener("focusin", handleFocusIn, true);
   document.addEventListener("input", handleInput, true);
+  document.addEventListener("keyup", handleKeyUp, true);
+  document.addEventListener("paste", handlePasteCut, true);
+  document.addEventListener("cut", handlePasteCut, true);
+  document.addEventListener("mouseup", handlePointerUp, true);
   document.addEventListener("mousemove", handleMouseMove, { passive: true });
   window.addEventListener("scroll", scheduleReposition, true);
   window.addEventListener("resize", scheduleReposition, { passive: true });

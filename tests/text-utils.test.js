@@ -198,9 +198,61 @@ test("getEditableRoot filters disabled/readonly/password inputs and code editors
     tagName: "TEXTAREA",
     disabled: false,
     readOnly: false,
-    closest: (sel) => (sel.includes(".monaco-editor") ? {} : null),
+    matches: (sel) => sel.includes(".monaco-editor"),
   };
   assert.equal(Utils.getEditableRoot(monacoChild), null);
+
+  // Url / custom text-like inputs are allowed; tel/date are excluded
+  const urlInput = {
+    nodeType: 1,
+    tagName: "INPUT",
+    type: "url",
+    disabled: false,
+    readOnly: false,
+    getAttribute: (k) => (k === "type" ? "url" : null),
+  };
+  assert.equal(Utils.getEditableRoot(urlInput), urlInput);
+
+  const dateInput = {
+    nodeType: 1,
+    tagName: "INPUT",
+    type: "date",
+    disabled: false,
+    readOnly: false,
+    getAttribute: (k) => (k === "type" ? "date" : null),
+  };
+  assert.equal(Utils.getEditableRoot(dateInput), null);
+
+  // Shadow DOM traversal for contenteditable inside a ShadowRoot
+  const shadowHost = {
+    nodeType: 1,
+    tagName: "DIV",
+    matches: () => false,
+    parentElement: null,
+  };
+  const shadowRoot = {
+    host: shadowHost,
+  };
+  const shadowEditor = {
+    nodeType: 1,
+    tagName: "DIV",
+    isContentEditable: true,
+    parentElement: null,
+    matches: () => false,
+    getAttribute: (k) => (k === "contenteditable" ? "true" : null),
+    getRootNode: () => shadowRoot,
+  };
+  assert.equal(Utils.getEditableRoot(shadowEditor), shadowEditor);
+
+  // designMode iframe body
+  const dmBody = { nodeType: 1, tagName: "BODY" };
+  const dmChild = {
+    nodeType: 1,
+    tagName: "P",
+    parentElement: dmBody,
+    ownerDocument: { designMode: "on", body: dmBody },
+  };
+  assert.equal(Utils.getEditableRoot(dmChild), dmBody);
 });
 
 test("manifest.json is valid and all referenced files and icons exist on disk", () => {
