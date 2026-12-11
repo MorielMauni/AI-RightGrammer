@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RightGrammer Settings</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="popup">
+      <header class="header">
+        <div class="brand">
+          <img src="../icons/icon32.png" alt="RightGrammer" class="logo" />
+          <div>
+            <h1 class="title">RightGrammer</h1>
+            <p class="subtitle">Grammar &amp; Spelling Assistant</p>
+          </div>
+        </div>
+        <span id="statusBadge" class="status-badge status-active">Active</span>
+      </header>
+
+      <section class="card">
+        <div class="row">
+          <div class="row-text">
+            <span class="row-label">Grammar &amp; Spelling Check</span>
+            <span class="row-desc">Check all websites automatically</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="globalToggle" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="row">
+          <div class="row-text">
+            <span class="row-label">Enable on this site</span>
+            <span id="siteDomain" class="row-desc">Current tab</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="siteToggle" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </section>
+
+      <section class="card">
+        <label for="languageSelect" class="section-label">Language</label>
+        <select id="languageSelect" class="select">
+          <option value="en-US">English (US)</option>
+          <option value="auto">Auto-detect</option>
+          <option value="en-GB">English (UK)</option>
+          <option value="en-CA">English (Canada)</option>
+          <option value="en-AU">English (Australia)</option>
+          <option value="es">Spanish</option>
+          <option value="fr">French</option>
+          <option value="de-DE">German</option>
+          <option value="pt-BR">Portuguese (Brazil)</option>
+          <option value="it">Italian</option>
+          <option value="nl">Dutch</option>
+          <option value="pl-PL">Polish</option>
+        </select>
+      </section>
+
+      <section class="card">
+        <div class="dict-header">
+          <span class="section-label">Personal Dictionary</span>
+          <span id="dictCount" class="count-pill">0</span>
+        </div>
+
+        <form id="dictForm" class="dict-form">
+          <input
+            type="text"
+            id="dictInput"
+            class="dict-input"
+            placeholder="Add word or name…"
+            autocomplete="off"
+          />
+          <button type="submit" class="add-btn">Add</button>
+        </form>
+
+        <div id="dictList" class="dict-list"></div>
+      </section>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

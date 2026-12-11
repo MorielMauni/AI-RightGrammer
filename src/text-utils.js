@@ -1,0 +1,409 @@
+(function (root) {
+  "use strict";
+
+  const ALLOWED_INPUT_TYPES = new Set(["text", "search", "email"]);
+  const SKIPPED_AUTOCOMPLETE = new Set([
+    "username",
+    "current-password",
+    "new-password",
+    "one-time-code",
+    "cc-number",
+    "cc-csc",
+  ]);
+  const CODE_EDITOR_SELECTOR =
+    ".monaco-editor, .CodeMirror, .cm-editor, .ace_editor";
+
+  const BLOCK_TAGS = new Set([
+    "DIV",
+    "P",
+    "LI",
+    "UL",
+    "OL",
+    "BLOCKQUOTE",
+    "PRE",
+    "H1",
+    "H2",
+    "H3",
+    "H4",
+    "H5",
+    "H6",
+    "TR",
+    "SECTION",
+    "ARTICLE",
+  ]);
+
+  const SKIPPED_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "SVG"]);
+
+  /**
+   * Resolve an element or child node to its editable root (<textarea>,
+   * text-like <input>, or root contenteditable container), or null if ineligible.
+   */
+  function getEditableRoot(node) {
+    if (!node) return null;
+    const el = node.nodeType === 3 ? node.parentElement : node;
+    if (!el || el.nodeType !== 1) return null;
+
+    if (typeof el.closest === "function" && el.closest(CODE_EDITOR_SELECTOR)) {
+      return null;
+    }
+
+    const tag = (el.tagName || "").toUpperCase();
+    if (tag === "TEXTAREA") {
+      if (el.disabled || el.readOnly) return null;
+      return el;
+    }
+
+    if (tag === "INPUT") {
+      if (el.disabled || el.readOnly) return null;
+      const typeAttr =
+        (typeof el.getAttribute === "function" && el.getAttribute("type")) ||
+        el.type ||
+        "text";
+      const normalizedType = String(typeAttr).trim().toLowerCase();
+      if (!ALLOWED_INPUT_TYPES.has(normalizedType)) return null;
+
+      const autocomplete = String(
+        (typeof el.getAttribute === "function" &&
+          el.getAttribute("autocomplete")) ||
+          el.autocomplete ||
+          ""
+      )
+        .trim()
+        .toLowerCase();
+      if (SKIPPED_AUTOCOMPLETE.has(autocomplete)) return null;
+
+      return el;
+    }
+
+    if (el.isContentEditable) {
+      let curr = el;
+      while (curr.parentElement && curr.parentElement.isContentEditable) {
+        curr = curr.parentElement;
+      }
+      if (
+        typeof curr.getAttribute === "function" &&
+        curr.getAttribute("contenteditable") === "false"
+      ) {
+        return null;
+      }
+      if (
+        typeof curr.closest === "function" &&
+        curr.closest(CODE_EDITOR_SELECTOR)
+      ) {
+        return null;
+      }
+      return curr;
+    }
+
+    return null;
+  }
+
+  function makeIgnoreKey(offset, length, flaggedText) {
+    return `${offset}:${length}:${flaggedText}`;
+  }
+
+  /**
+   * Normalize LanguageTool matches: validate bounds, filter personal dictionary
+   * and ignored entries, deduplicate top 3 suggestions, and resolve overlaps.
+   */
+  function normalizeMatches(
+    rawMatches,
+    text,
+    personalDictionarySet,
+    ignoredKeysSet
+  ) {
+    if (!Array.isArray(rawMatches) || typeof text !== "string" || !text) {
+      return [];
+    }
+
+    const dict =
+      personalDictionarySet instanceof Set ? personalDictionarySet : new Set();
+    const ignored =
+      ignoredKeysSet instanceof Set ? ignoredKeysSet : new Set();
+
+    const candidates = [];
+
+    for (let i = 0; i < rawMatches.length; i++) {
+      const m = rawMatches[i];
+      if (!m || typeof m.offset !== "number" || typeof m.length !== "number") {
+        continue;
+      }
+      const offset = m.offset;
+      const length = m.length;
+      if (offset < 0 || length <= 0 || offset + length > text.length) {
+        continue;
+      }
+
+      const flaggedText = text.slice(offset, offset + length);
+      if (!flaggedText.trim()) continue;
+
+      if (dict.has(flaggedText.trim().toLowerCase())) {
+        continue;
+      }
+
+      const ignoreKey = makeIgnoreKey(offset, length, flaggedText);
+      if (ignored.has(ignoreKey)) {
+        continue;
+      }
+
+      const seen = new Set();
+      const suggestions = [];
+      if (Array.isArray(m.replacements)) {
+        for (let j = 0; j < m.replacements.length; j++) {
+          const val = m.replacements[j] && m.replacements[j].value;
+          if (typeof val === "string" && val.length > 0 && !seen.has(val)) {
+            seen.add(val);
+            suggestions.push(val);
+            if (suggestions.length >= 3) break;
+          }
+        }
+      }
+
+      const rule = m.rule || {};
+      const ruleId = String(rule.id || "");
+      const catId = String((rule.category && rule.category.id) || "");
+      const isSpelling =
+        rule.issueType === "misspelling" ||
+        ruleId.includes("MORFOLOGIK") ||
+        catId === "TYPOS";
+
+      const category = isSpelling
+        ? "Spelling"
+        : m.shortMessage ||
+          (rule.category && rule.category.name) ||
+          "Grammar";
+
+      candidates.push({
+        id: `${offset}:${length}:${i}`,
+        offset,
+        length,
+        flaggedText,
+        message: m.message || "Possible grammar or spelling issue.",
+        shortMessage: m.shortMessage || category,
+        category,
+        isSpelling,
+        suggestions,
+      });
+    }
+
+    // Sort by offset ascending, longer match first on ties, then drop overlaps.
+    candidates.sort((a, b) => a.offset - b.offset || b.length - a.length);
+
+    const resolved = [];
+    let lastEnd = -1;
+    for (let i = 0; i < candidates.length; i++) {
+      const item = candidates[i];
+      if (item.offset >= lastEnd) {
+        resolved.push(item);
+        lastEnd = item.offset + item.length;
+      }
+    }
+
+    return resolved;
+  }
+
+  /**
+   * Splice a replacement string into text and return updated text, caret, and delta.
+   */
+  function applyTextReplacement(text, offset, length, replacement) {
+    const newText =
+      text.slice(0, offset) + replacement + text.slice(offset + length);
+    return {
+      newText,
+      newCaretOffset: offset + replacement.length,
+      delta: replacement.length - length,
+    };
+  }
+
+  /**
+   * Remove matches overlapping [editOffset, editOffset + removedLength) and
+   * shift downstream match offsets by (insertedLength - removedLength).
+   */
+  function shiftMatchesAfterEdit(
+    matches,
+    editOffset,
+    removedLength,
+    insertedLength
+  ) {
+    if (!Array.isArray(matches)) return [];
+    const editEnd = editOffset + removedLength;
+    const delta = insertedLength - removedLength;
+    const updated = [];
+
+    for (let i = 0; i < matches.length; i++) {
+      const m = matches[i];
+      const mEnd = m.offset + m.length;
+      // Drop any match overlapping or touching the edited span
+      if (mEnd > editOffset && m.offset < editEnd) {
+        continue;
+      }
+      if (m.offset >= editEnd) {
+        updated.push(
+          Object.assign({}, m, {
+            offset: m.offset + delta,
+          })
+        );
+      } else {
+        updated.push(m);
+      }
+    }
+
+    return updated;
+  }
+
+  /**
+   * Walk a contenteditable root DOM tree and build a flat plain-text string
+   * alongside text-node offset segments for exact Range reconstruction.
+   */
+  function buildTextMap(rootEl) {
+    const segments = [];
+    let text = "";
+
+    function walk(node) {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        const val = node.nodeValue || "";
+        if (val.length > 0) {
+          const start = text.length;
+          text += val;
+          segments.push({ node, start, end: text.length });
+        }
+        return;
+      }
+
+      if (node.nodeType !== 1) return;
+      const tag = (node.tagName || "").toUpperCase();
+      if (SKIPPED_TAGS.has(tag)) return;
+
+      if (tag === "BR") {
+        text += "\n";
+        return;
+      }
+
+      const isBlock = node !== rootEl && BLOCK_TAGS.has(tag);
+      if (isBlock && text.length > 0 && !text.endsWith("\n")) {
+        text += "\n";
+      }
+
+      const children = node.childNodes || [];
+      for (let i = 0; i < children.length; i++) {
+        walk(children[i]);
+      }
+
+      if (isBlock && text.length > 0 && !text.endsWith("\n")) {
+        text += "\n";
+      }
+    }
+
+    walk(rootEl);
+    return { text, segments };
+  }
+
+  /**
+   * Map [startOffset, endOffset] in buildTextMap().text back to DOM Range
+   * endpoints { startNode, startOffset, endNode, endOffset }.
+   */
+  function findDomRangePoints(segments, startOffset, endOffset) {
+    if (
+      !Array.isArray(segments) ||
+      segments.length === 0 ||
+      startOffset < 0 ||
+      endOffset <= startOffset
+    ) {
+      return null;
+    }
+
+    let startNode = null;
+    let localStart = 0;
+    let endNode = null;
+    let localEnd = 0;
+
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (!startNode && startOffset >= seg.start && startOffset < seg.end) {
+        startNode = seg.node;
+        localStart = startOffset - seg.start;
+      }
+      if (!endNode && endOffset > seg.start && endOffset <= seg.end) {
+        endNode = seg.node;
+        localEnd = endOffset - seg.start;
+      }
+      if (startNode && endNode) break;
+    }
+
+    // Handle spans that begin right before a trailing newline/segment gap
+    if (!startNode || !endNode) {
+      return null;
+    }
+
+    return {
+      startNode,
+      startOffset: localStart,
+      endNode,
+      endOffset: localEnd,
+    };
+  }
+
+  /**
+   * Parse response JSON from api.dictionaryapi.dev/api/v2/entries/en/<word>.
+   */
+  function parseDictionaryResponse(apiJson) {
+    if (!Array.isArray(apiJson) || apiJson.length === 0) {
+      return null;
+    }
+    const entry = apiJson[0];
+    if (!entry || !Array.isArray(entry.meanings)) {
+      return null;
+    }
+
+    let phonetic = typeof entry.phonetic === "string" ? entry.phonetic : "";
+    if (!phonetic && Array.isArray(entry.phonetics)) {
+      for (let i = 0; i < entry.phonetics.length; i++) {
+        const p = entry.phonetics[i];
+        if (p && typeof p.text === "string" && p.text.trim()) {
+          phonetic = p.text.trim();
+          break;
+        }
+      }
+    }
+
+    for (let i = 0; i < entry.meanings.length; i++) {
+      const meaning = entry.meanings[i];
+      if (!meaning || !Array.isArray(meaning.definitions)) continue;
+      for (let j = 0; j < meaning.definitions.length; j++) {
+        const def = meaning.definitions[j];
+        if (def && typeof def.definition === "string" && def.definition.trim()) {
+          return {
+            word: String(entry.word || "").trim(),
+            phonetic,
+            partOfSpeech: String(meaning.partOfSpeech || "").trim(),
+            definition: def.definition.trim(),
+            example:
+              typeof def.example === "string" ? def.example.trim() : "",
+          };
+        }
+      }
+    }
+
+    return null;
+  }
+
+  const exported = {
+    ALLOWED_INPUT_TYPES,
+    SKIPPED_AUTOCOMPLETE,
+    getEditableRoot,
+    makeIgnoreKey,
+    normalizeMatches,
+    applyTextReplacement,
+    shiftMatchesAfterEdit,
+    buildTextMap,
+    findDomRangePoints,
+    parseDictionaryResponse,
+  };
+
+  root.RightGrammerUtils = exported;
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = exported;
+  }
+})(typeof globalThis !== "undefined" ? globalThis : this);
