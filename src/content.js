@@ -9,6 +9,7 @@
   if (!Utils) return;
 
   const DEBOUNCE_MS = 750;
+  const AI_DEBOUNCE_MS = 900;
   const FOCUS_DEBOUNCE_MS = 180;
   const HIDE_DELAY_MS = 180;
   const HOST_ID = "rightgrammer-overlay-host";
@@ -16,9 +17,15 @@
   const state = {
     enabled: true,
     language: "en-US",
+    aiEnabled: true,
+    hasApiKey: false,
     disabledDomains: new Set(),
     personalDictionary: new Set(),
   };
+
+  function getDebounceMs() {
+    return state.aiEnabled && state.hasApiKey ? AI_DEBOUNCE_MS : DEBOUNCE_MS;
+  }
 
   // Element -> { text, rawMatches, matches, ignoredKeys: Set, debounceTimer, requestSeq, rects }
   const tracked = new Map();
@@ -164,7 +171,7 @@
       } else {
         renderAllHighlights();
       }
-      scheduleCheck(el, DEBOUNCE_MS);
+      scheduleCheck(el, getDebounceMs());
     });
 
     activeEditorObserver.observe(el, {
@@ -268,6 +275,50 @@
       .rg-badge-grammar {
         background: #fef3c7;
         color: #b45309;
+      }
+
+      .rg-badge-ai {
+        background: #ede9fe;
+        color: #6d28d9;
+      }
+
+      .rg-sentence-card {
+        background: linear-gradient(135deg, #eef2ff 0%, #f5f3ff 100%);
+        border: 1px solid #c7d2fe;
+        border-radius: 9px;
+        padding: 7px 9px;
+        margin-bottom: 8px;
+      }
+
+      .rg-sentence-label {
+        font-size: 11px;
+        font-weight: 700;
+        color: #4f46e5;
+        margin-bottom: 4px;
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+
+      .rg-sentence-btn {
+        appearance: none;
+        width: 100%;
+        text-align: start;
+        background: #4f46e5;
+        color: #ffffff;
+        border: none;
+        border-radius: 7px;
+        padding: 6px 9px;
+        font-family: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        line-height: 1.4;
+        cursor: pointer;
+        transition: background-color 0.12s ease;
+      }
+
+      .rg-sentence-btn:hover {
+        background: #4338ca;
       }
 
       .rg-wrong-word {
@@ -800,7 +851,9 @@
     header.className = "rg-header";
 
     const badge = document.createElement("span");
-    badge.className = match.isSpelling
+    badge.className = match.isAiContext
+      ? "rg-badge rg-badge-ai"
+      : match.isSpelling
       ? "rg-badge rg-badge-spelling"
       : "rg-badge rg-badge-grammar";
     badge.textContent = match.category || (match.isSpelling ? "Spelling" : "Grammar");
@@ -812,6 +865,46 @@
     header.appendChild(badge);
     header.appendChild(wrong);
     tooltipEl.appendChild(header);
+
+    // Whole-sentence AI fix card (when available and distinct from single word)
+    const sf = match.sentenceFix;
+    const showSentenceFix =
+      sf &&
+      sf.correctedText &&
+      sf.correctedText !== sf.originalText &&
+      (sf.originalText.trim().includes(" ") ||
+        sf.correctedText !== (match.suggestions && match.suggestions[0]));
+
+    if (showSentenceFix) {
+      const sentenceCard = document.createElement("div");
+      sentenceCard.className = "rg-sentence-card";
+
+      const sentenceLabel = document.createElement("div");
+      sentenceLabel.className = "rg-sentence-label";
+      sentenceLabel.textContent = "✨ Fix whole sentence";
+
+      const sentenceBtn = document.createElement("button");
+      sentenceBtn.type = "button";
+      sentenceBtn.className = "rg-sentence-btn";
+      sentenceBtn.setAttribute("dir", "auto");
+      sentenceBtn.textContent = sf.correctedText;
+      sentenceBtn.title = "Replace the entire sentence with this fix";
+      sentenceBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        applyRangeReplacement(
+          element,
+          sf.offset,
+          sf.length,
+          sf.originalText,
+          sf.correctedText
+        );
+      });
+
+      sentenceCard.appendChild(sentenceLabel);
+      sentenceCard.appendChild(sentenceBtn);
+      tooltipEl.appendChild(sentenceCard);
+    }
 
     // Dictionary preview box (populated asynchronously)
     const dictBox = document.createElement("div");
@@ -834,14 +927,24 @@
 
         pill.addEventListener("mouseenter", () => {
           if (activeTooltip && activeTooltip.renderToken === renderToken) {
-            fetchDefinitionIntoBox(suggestion, dictBox, renderToken);
+            fetchDefinitionIntoBox(
+              Utils.stripEdgePunctuation(suggestion),
+              dictBox,
+              renderToken
+            );
           }
         });
 
         pill.addEventListener("click", (e) => {
           e.preventDefault();
           e.stopPropagation();
-          applySuggestion(element, match, suggestion);
+          applyRangeReplacement(
+            element,
+            match.offset,
+            match.length,
+            match.flaggedText,
+            suggestion
+          );
         });
 
         sugWrap.appendChild(pill);
@@ -860,7 +963,11 @@
     // Dictionary definition box
     tooltipEl.appendChild(dictBox);
     if (match.suggestions && match.suggestions.length > 0) {
-      fetchDefinitionIntoBox(match.suggestions[0], dictBox, renderToken);
+      fetchDefinitionIntoBox(
+        Utils.stripEdgePunctuation(match.suggestions[0]),
+        dictBox,
+        renderToken
+      );
     }
 
     // Footer actions: Ignore & Add to Dictionary
@@ -910,16 +1017,13 @@
     }
   }
 
-  function applySuggestion(el, match, replacement) {
+  function applyRangeReplacement(el, offset, length, expectedText, replacement) {
     if (!el || !el.isConnected) return;
 
     const tag = (el.tagName || "").toUpperCase();
     if (tag === "INPUT" || tag === "TEXTAREA") {
       const currentVal = el.value || "";
-      if (
-        currentVal.slice(match.offset, match.offset + match.length) !==
-        match.flaggedText
-      ) {
+      if (currentVal.slice(offset, offset + length) !== expectedText) {
         hideTooltip();
         scheduleCheck(el, 50);
         return;
@@ -927,13 +1031,13 @@
 
       el.focus({ preventScroll: true });
       if (typeof el.setSelectionRange === "function") {
-        el.setSelectionRange(match.offset, match.offset + match.length);
+        el.setSelectionRange(offset, offset + length);
       }
 
       const { newText, newCaretOffset } = Utils.applyTextReplacement(
         currentVal,
-        match.offset,
-        match.length,
+        offset,
+        length,
         replacement
       );
 
@@ -964,27 +1068,21 @@
         entry.text = el.value;
         entry.matches = Utils.shiftMatchesAfterEdit(
           entry.matches,
-          match.offset,
-          match.length,
-          replacement.length
+          offset,
+          length,
+          replacement.length,
+          replacement
         );
       }
     } else {
       const { text, segments } = Utils.buildTextMap(el);
-      if (
-        text.slice(match.offset, match.offset + match.length) !==
-        match.flaggedText
-      ) {
+      if (text.slice(offset, offset + length) !== expectedText) {
         hideTooltip();
         scheduleCheck(el, 50);
         return;
       }
 
-      const pts = Utils.findDomRangePoints(
-        segments,
-        match.offset,
-        match.offset + match.length
-      );
+      const pts = Utils.findDomRangePoints(segments, offset, offset + length);
       if (!pts) {
         hideTooltip();
         return;
@@ -1063,9 +1161,10 @@
         entry.text = lastObservedText;
         entry.matches = Utils.shiftMatchesAfterEdit(
           entry.matches,
-          match.offset,
-          match.length,
-          replacement.length
+          offset,
+          length,
+          replacement.length,
+          replacement
         );
       }
     }
@@ -1152,12 +1251,17 @@
     }
 
     const seq = ++entry.requestSeq;
+    const tag = (el.tagName || "").toUpperCase();
+    const isShortSearchInput =
+      tag === "INPUT" &&
+      (el.type === "search" || text.trim().split(/\s+/).length <= 4);
 
     chrome.runtime.sendMessage(
       {
         type: "CHECK_GRAMMAR",
         text,
         language: state.language,
+        isShortSearchInput,
       },
       (res) => {
         if (chrome.runtime.lastError) return;
@@ -1263,7 +1367,7 @@
       renderAllHighlights();
     }
 
-    scheduleCheck(root, DEBOUNCE_MS);
+    scheduleCheck(root, getDebounceMs());
   }
 
   function handleKeyUp(e) {
@@ -1284,7 +1388,7 @@
       } else {
         renderAllHighlights();
       }
-      scheduleCheck(root, DEBOUNCE_MS);
+      scheduleCheck(root, getDebounceMs());
     }
   }
 
@@ -1319,10 +1423,21 @@
 
   function loadSettingsAndStart() {
     chrome.storage.local.get(
-      ["enabled", "language", "disabledDomains", "personalDictionary"],
+      [
+        "enabled",
+        "language",
+        "aiEnabled",
+        "geminiApiKey",
+        "disabledDomains",
+        "personalDictionary",
+      ],
       (data) => {
         if (typeof data.enabled === "boolean") state.enabled = data.enabled;
         if (typeof data.language === "string") state.language = data.language;
+        if (typeof data.aiEnabled === "boolean") state.aiEnabled = data.aiEnabled;
+        state.hasApiKey = Boolean(
+          typeof data.geminiApiKey === "string" && data.geminiApiKey.trim()
+        );
         if (Array.isArray(data.disabledDomains)) {
           state.disabledDomains = new Set(data.disabledDomains);
         }
@@ -1353,6 +1468,17 @@
       }
       if (changes.language) {
         state.language = changes.language.newValue || "en-US";
+        shouldRecheck = true;
+      }
+      if (changes.aiEnabled) {
+        state.aiEnabled = Boolean(changes.aiEnabled.newValue);
+        shouldRecheck = true;
+      }
+      if (changes.geminiApiKey) {
+        state.hasApiKey = Boolean(
+          typeof changes.geminiApiKey.newValue === "string" &&
+            changes.geminiApiKey.newValue.trim()
+        );
         shouldRecheck = true;
       }
       if (changes.disabledDomains) {

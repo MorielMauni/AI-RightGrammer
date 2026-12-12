@@ -285,3 +285,66 @@ body {
 .dict-remove:hover {
   color: #ef4444;
 }
+
+.status-ai {
+  background: #ede9fe;
+  color: #6d28d9;
+}
+
+.ai-key-form {
+  margin-top: 9px;
+  margin-bottom: 6px;
+}
+
+.ai-status {
+  font-size: 11.5px;
+  color: #64748b;
+  margin-bottom: 6px;
+}
+
+.ai-status-ok {
+  color: #15803d;
+  font-weight: 600;
+}
+
+.ai-status-err {
+  color: #b91c1c;
+  font-weight: 600;
+}
+
+.guide-box {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 6px 9px;
+  font-size: 11.5px;
+  color: #475569;
+}
+
+.guide-summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: #4f46e5;
+  user-select: none;
+}
+
+.guide-steps {
+  margin-top: 6px;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.guide-steps a {
+  color: #4f46e5;
+  font-weight: 600;
+  text-decoration: underline;
+}
+
+.guide-steps code {
+  background: #e2e8f0;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 11px;
+}

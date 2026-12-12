@@ -157,6 +157,14 @@
     return null;
   }
 
+  const EDGE_PUNCT_RE =
+    /^[\s.,!?;:()\[\]{}<>«»„"“”'‘’\-–—…]+|[\s.,!?;:()\[\]{}<>«»„"“”'‘’\-–—…]+$/g;
+
+  function stripEdgePunctuation(word) {
+    if (typeof word !== "string") return "";
+    return word.replace(EDGE_PUNCT_RE, "");
+  }
+
   function makeIgnoreKey(offset, length, flaggedText) {
     return `${offset}:${length}:${flaggedText}`;
   }
@@ -226,11 +234,37 @@
         ruleId.includes("MORFOLOGIK") ||
         catId === "TYPOS";
 
-      const category = isSpelling
+      const isAiContext =
+        ruleId === "AI_CONTEXT" || ruleId === "AI_PUNCTUATION";
+      const category = isAiContext
+        ? m.shortMessage || "AI Context"
+        : isSpelling
         ? "Spelling"
         : m.shortMessage ||
           (rule.category && rule.category.name) ||
           "Grammar";
+
+      let sentenceFix = null;
+      if (
+        m.sentenceFix &&
+        typeof m.sentenceFix.offset === "number" &&
+        typeof m.sentenceFix.length === "number" &&
+        m.sentenceFix.offset >= 0 &&
+        m.sentenceFix.length > 0 &&
+        m.sentenceFix.offset + m.sentenceFix.length <= text.length &&
+        typeof m.sentenceFix.correctedText === "string"
+      ) {
+        sentenceFix = {
+          offset: m.sentenceFix.offset,
+          length: m.sentenceFix.length,
+          originalText: text.slice(
+            m.sentenceFix.offset,
+            m.sentenceFix.offset + m.sentenceFix.length
+          ),
+          correctedText: m.sentenceFix.correctedText,
+          explanation: m.sentenceFix.explanation || "",
+        };
+      }
 
       candidates.push({
         id: `${offset}:${length}:${i}`,
@@ -241,7 +275,9 @@
         shortMessage: m.shortMessage || category,
         category,
         isSpelling,
+        isAiContext,
         suggestions,
+        sentenceFix,
       });
     }
 
@@ -276,13 +312,14 @@
 
   /**
    * Remove matches overlapping [editOffset, editOffset + removedLength) and
-   * shift downstream match offsets by (insertedLength - removedLength).
+   * shift downstream match offsets (and sentenceFix metadata) by delta.
    */
   function shiftMatchesAfterEdit(
     matches,
     editOffset,
     removedLength,
-    insertedLength
+    insertedLength,
+    replacementText
   ) {
     if (!Array.isArray(matches)) return [];
     const editEnd = editOffset + removedLength;
@@ -296,14 +333,49 @@
       if (mEnd > editOffset && m.offset < editEnd) {
         continue;
       }
+
+      let nextSentenceFix = m.sentenceFix || null;
+      if (nextSentenceFix) {
+        const sfStart = nextSentenceFix.offset;
+        const sfEnd = sfStart + nextSentenceFix.length;
+        if (sfStart >= editEnd) {
+          nextSentenceFix = Object.assign({}, nextSentenceFix, {
+            offset: sfStart + delta,
+          });
+        } else if (editOffset >= sfStart && editEnd <= sfEnd) {
+          if (typeof replacementText === "string") {
+            const relStart = editOffset - sfStart;
+            const newOrig =
+              nextSentenceFix.originalText.slice(0, relStart) +
+              replacementText +
+              nextSentenceFix.originalText.slice(relStart + removedLength);
+            if (newOrig === nextSentenceFix.correctedText) {
+              nextSentenceFix = null;
+            } else {
+              nextSentenceFix = Object.assign({}, nextSentenceFix, {
+                originalText: newOrig,
+                length: nextSentenceFix.length + delta,
+              });
+            }
+          } else {
+            nextSentenceFix = null;
+          }
+        }
+      }
+
       if (m.offset >= editEnd) {
         updated.push(
           Object.assign({}, m, {
             offset: m.offset + delta,
+            sentenceFix: nextSentenceFix,
           })
         );
       } else {
-        updated.push(m);
+        updated.push(
+          Object.assign({}, m, {
+            sentenceFix: nextSentenceFix,
+          })
+        );
       }
     }
 
@@ -453,6 +525,7 @@
     SKIPPED_AUTOCOMPLETE,
     closestAcrossShadow,
     getEditableRoot,
+    stripEdgePunctuation,
     makeIgnoreKey,
     normalizeMatches,
     applyTextReplacement,

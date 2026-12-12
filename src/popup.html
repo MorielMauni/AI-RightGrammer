@@ -46,6 +46,54 @@
       </section>
 
       <section class="card">
+        <div class="row">
+          <div class="row-text">
+            <span class="row-label">✨ AI Sentence Mode</span>
+            <span class="row-desc">Understand full sentence intent &amp; punctuation</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="aiToggle" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <form id="apiKeyForm" class="dict-form ai-key-form">
+          <input
+            type="password"
+            id="apiKeyInput"
+            class="dict-input"
+            placeholder="Paste free Gemini API key…"
+            autocomplete="off"
+          />
+          <button type="submit" id="saveKeyBtn" class="add-btn">Save</button>
+        </form>
+
+        <div id="aiStatus" class="ai-status">
+          Classic mode (add free key to enable AI)
+        </div>
+
+        <details class="guide-box">
+          <summary class="guide-summary">
+            How to get a free Gemini API key (1 min)
+          </summary>
+          <ol class="guide-steps">
+            <li>
+              Open
+              <a
+                href="https://aistudio.google.com/apikey"
+                target="_blank"
+                rel="noopener noreferrer"
+                >Google AI Studio</a
+              >
+              and sign in with your Google account.
+            </li>
+            <li>Click <strong>Create API key</strong> (free tier, no card needed).</li>
+            <li>Copy the key (starts with <code>AIza...</code>), paste it above, and click <strong>Save</strong>.</li>
+          </ol>
+        </details>
+      </section>
+
+      <section class="card">
         <label for="languageSelect" class="section-label">Language</label>
         <select id="languageSelect" class="select">
           <option value="en-US">English (US)</option>

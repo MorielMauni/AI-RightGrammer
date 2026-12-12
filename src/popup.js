@@ -6,6 +6,11 @@
   const globalToggle = document.getElementById("globalToggle");
   const siteToggle = document.getElementById("siteToggle");
   const siteDomainEl = document.getElementById("siteDomain");
+  const aiToggle = document.getElementById("aiToggle");
+  const apiKeyForm = document.getElementById("apiKeyForm");
+  const apiKeyInput = document.getElementById("apiKeyInput");
+  const saveKeyBtn = document.getElementById("saveKeyBtn");
+  const aiStatus = document.getElementById("aiStatus");
   const languageSelect = document.getElementById("languageSelect");
   const dictForm = document.getElementById("dictForm");
   const dictInput = document.getElementById("dictInput");
@@ -16,6 +21,8 @@
   let currentState = {
     enabled: true,
     language: "en-US",
+    aiEnabled: true,
+    geminiApiKey: "",
     disabledDomains: [],
     personalDictionary: [],
   };
@@ -34,8 +41,38 @@
       statusBadge.className = "status-badge status-site-off";
       return;
     }
+    if (currentState.aiEnabled && currentState.geminiApiKey.trim()) {
+      statusBadge.textContent = "AI Active";
+      statusBadge.className = "status-badge status-ai";
+      return;
+    }
     statusBadge.textContent = "Active";
     statusBadge.className = "status-badge status-active";
+  }
+
+  function updateAiStatus(customMsg, kind) {
+    if (customMsg) {
+      aiStatus.textContent = customMsg;
+      aiStatus.className =
+        kind === "ok"
+          ? "ai-status ai-status-ok"
+          : kind === "err"
+          ? "ai-status ai-status-err"
+          : "ai-status";
+      return;
+    }
+
+    const hasKey = Boolean(currentState.geminiApiKey.trim());
+    if (!hasKey) {
+      aiStatus.textContent = "Classic mode (add free key to enable AI)";
+      aiStatus.className = "ai-status";
+    } else if (!currentState.aiEnabled) {
+      aiStatus.textContent = "AI paused — using Classic mode";
+      aiStatus.className = "ai-status";
+    } else {
+      aiStatus.textContent = "✓ AI Sentence Mode ready";
+      aiStatus.className = "ai-status ai-status-ok";
+    }
   }
 
   function renderDictionary() {
@@ -78,6 +115,8 @@
 
   function renderAll() {
     globalToggle.checked = Boolean(currentState.enabled);
+    aiToggle.checked = Boolean(currentState.aiEnabled);
+    apiKeyInput.value = currentState.geminiApiKey || "";
     languageSelect.value = currentState.language || "en-US";
 
     if (currentHostname) {
@@ -93,6 +132,7 @@
     }
 
     updateStatusBadge();
+    updateAiStatus();
     renderDictionary();
   }
 
@@ -114,11 +154,22 @@
       }
 
       chrome.storage.local.get(
-        ["enabled", "language", "disabledDomains", "personalDictionary"],
+        [
+          "enabled",
+          "language",
+          "aiEnabled",
+          "geminiApiKey",
+          "disabledDomains",
+          "personalDictionary",
+        ],
         (data) => {
           currentState = {
             enabled: typeof data.enabled === "boolean" ? data.enabled : true,
             language: data.language || "en-US",
+            aiEnabled:
+              typeof data.aiEnabled === "boolean" ? data.aiEnabled : true,
+            geminiApiKey:
+              typeof data.geminiApiKey === "string" ? data.geminiApiKey : "",
             disabledDomains: Array.isArray(data.disabledDomains)
               ? data.disabledDomains
               : [],
@@ -150,6 +201,52 @@
         disabledDomains: currentState.disabledDomains,
       });
       updateStatusBadge();
+    });
+
+    aiToggle.addEventListener("change", () => {
+      currentState.aiEnabled = aiToggle.checked;
+      chrome.storage.local.set({ aiEnabled: currentState.aiEnabled });
+      updateStatusBadge();
+      updateAiStatus();
+    });
+
+    apiKeyForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const key = apiKeyInput.value.trim();
+      currentState.geminiApiKey = key;
+
+      if (!key) {
+        chrome.storage.local.set({ geminiApiKey: "" });
+        updateStatusBadge();
+        updateAiStatus();
+        return;
+      }
+
+      saveKeyBtn.disabled = true;
+      updateAiStatus("Checking key…");
+
+      chrome.runtime.sendMessage(
+        { type: "TEST_GEMINI_KEY", apiKey: key },
+        (res) => {
+          saveKeyBtn.disabled = false;
+          if (chrome.runtime.lastError) {
+            chrome.storage.local.set({ geminiApiKey: key });
+            updateStatusBadge();
+            updateAiStatus("Key saved (could not verify right now)");
+            return;
+          }
+          if (res && res.ok) {
+            chrome.storage.local.set({ geminiApiKey: key });
+            updateStatusBadge();
+            updateAiStatus(`✓ Connected (${res.model})`, "ok");
+          } else {
+            updateAiStatus(
+              (res && res.error) || "Invalid API key",
+              "err"
+            );
+          }
+        }
+      );
     });
 
     languageSelect.addEventListener("change", () => {

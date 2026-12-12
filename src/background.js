@@ -1,11 +1,19 @@
 /* global chrome, importScripts, DecompressionStream, Response */
-importScripts("text-utils.js", "hebrew-engine.js");
+importScripts("text-utils.js", "hebrew-engine.js", "ai-sentence.js");
 
 const LANGUAGETOOL_URL = "https://api.languagetool.org/v2/check";
 const DICTIONARY_URL = "https://api.dictionaryapi.dev/api/v2/entries/en/";
 const HEBREW_WIKTIONARY_URL = "https://he.wiktionary.org/w/api.php";
+const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
+const PREFERRED_GEMINI_MODELS = [
+  "gemini-2.5-flash-lite",
+  "gemini-2.5-flash",
+  "gemini-2.0-flash",
+];
+
 const MAX_CHECK_LENGTH = 15000;
 const GRAMMAR_CACHE_LIMIT = 100;
+const AI_SENTENCE_CACHE_LIMIT = 300;
 const DICT_CACHE_LIMIT = 300;
 const SINGLE_WORD_RE = /^[a-zA-Z][a-zA-Z'-]{0,38}$/;
 const HEBREW_WORD_RE = /^[\u05D0-\u05EA][\u05D0-\u05EA"'\u05F3\u05F4-]{0,30}$/;
@@ -13,9 +21,11 @@ const HAS_HEBREW_RE = /[\u0590-\u05FF]/;
 const HAS_NON_HEBREW_LETTERS_RE = /[A-Za-z\u00C0-\u024F\u0400-\u04FF]/;
 
 const grammarCache = new Map();
+const aiSentenceCache = new Map();
 const dictCache = new Map();
 
 let hebrewCheckerPromise = null;
+let discoveredFlashModel = null;
 
 async function getHebrewChecker() {
   if (!hebrewCheckerPromise) {
@@ -67,6 +77,8 @@ chrome.runtime.onInstalled.addListener(async () => {
   const defaults = {
     enabled: true,
     language: "en-US",
+    aiEnabled: true,
+    geminiApiKey: "",
     disabledDomains: [],
     personalDictionary: [],
   };
@@ -81,6 +93,229 @@ chrome.runtime.onInstalled.addListener(async () => {
     await chrome.storage.local.set(toSet);
   }
 });
+
+async function discoverFlashModel(apiKey) {
+  const res = await fetch(`${GEMINI_API_BASE}/models`, {
+    headers: { "x-goog-api-key": apiKey },
+  });
+  if (!res.ok) return null;
+  const data = await res.json();
+  const models = Array.isArray(data.models) ? data.models : [];
+  const candidate = models.find(
+    (m) =>
+      m &&
+      typeof m.name === "string" &&
+      m.name.toLowerCase().includes("flash") &&
+      Array.isArray(m.supportedGenerationMethods) &&
+      m.supportedGenerationMethods.includes("generateContent")
+  );
+  if (!candidate) return null;
+  return candidate.name.replace(/^models\//, "");
+}
+
+async function callGeminiGenerateContent(apiKey, systemInstruction, userText) {
+  const modelsToTry = discoveredFlashModel
+    ? [
+        discoveredFlashModel,
+        ...PREFERRED_GEMINI_MODELS.filter((m) => m !== discoveredFlashModel),
+      ]
+    : [...PREFERRED_GEMINI_MODELS];
+
+  const payload = {
+    system_instruction: { parts: [{ text: systemInstruction }] },
+    contents: [{ role: "user", parts: [{ text: userText }] }],
+    generationConfig: {
+      temperature: 0.1,
+      responseMimeType: "application/json",
+    },
+  };
+
+  let lastError = { ok: false, status: 500, error: "Gemini API unavailable" };
+
+  for (let i = 0; i < modelsToTry.length; i++) {
+    const model = modelsToTry[i];
+    const res = await fetch(
+      `${GEMINI_API_BASE}/models/${encodeURIComponent(model)}:generateContent`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
+        },
+        body: JSON.stringify(payload),
+      }
+    );
+
+    if (res.ok) {
+      const data = await res.json();
+      const text =
+        data?.candidates?.[0]?.content?.parts
+          ?.map((p) => p.text || "")
+          .join("") || "";
+      return { ok: true, model, text };
+    }
+
+    const errBody = await res.json().catch(() => null);
+    const errMsg = errBody?.error?.message || `HTTP ${res.status}`;
+    lastError = { ok: false, status: res.status, error: errMsg };
+
+    // Only try another model name on 404 (not found); stop immediately on auth/rate limit
+    if (res.status !== 404) {
+      return lastError;
+    }
+  }
+
+  // All preferred model names returned 404 — discover an active flash model once
+  const discovered = await discoverFlashModel(apiKey).catch(() => null);
+  if (discovered && !modelsToTry.includes(discovered)) {
+    discoveredFlashModel = discovered;
+    const res = await fetch(
+      `${GEMINI_API_BASE}/models/${encodeURIComponent(
+        discovered
+      )}:generateContent`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
+        },
+        body: JSON.stringify(payload),
+      }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      const text =
+        data?.candidates?.[0]?.content?.parts
+          ?.map((p) => p.text || "")
+          .join("") || "";
+      return { ok: true, model: discovered, text };
+    }
+  }
+
+  return lastError;
+}
+
+function shiftCachedSentenceMatches(relativeMatches, sentenceStart) {
+  if (!Array.isArray(relativeMatches) || relativeMatches.length === 0) {
+    return [];
+  }
+  return relativeMatches.map((m) =>
+    Object.assign({}, m, {
+      offset: m.offset + sentenceStart,
+      sentenceFix: m.sentenceFix
+        ? Object.assign({}, m.sentenceFix, {
+            offset: m.sentenceFix.offset + sentenceStart,
+          })
+        : null,
+    })
+  );
+}
+
+async function checkWithAiSentences(text, language, isShortSearchInput) {
+  const settings = await chrome.storage.local.get([
+    "aiEnabled",
+    "geminiApiKey",
+    "personalDictionary",
+  ]);
+  const aiEnabled =
+    typeof settings.aiEnabled === "boolean" ? settings.aiEnabled : true;
+  const apiKey = String(settings.geminiApiKey || "").trim();
+
+  if (!aiEnabled || !apiKey) {
+    return null;
+  }
+
+  const sentences = self.RightGrammerAI.splitIntoSentences(text);
+  if (sentences.length === 0) {
+    return { ok: true, matches: [], mode: "ai" };
+  }
+
+  const uncached = [];
+  const matchesBySentenceId = new Map();
+  const shortFlag = isShortSearchInput ? "1" : "0";
+
+  for (let i = 0; i < sentences.length; i++) {
+    const s = sentences[i];
+    const cacheKey = `${language}::${shortFlag}::${s.text}`;
+    const cached = getLruCache(aiSentenceCache, cacheKey);
+    if (cached !== undefined) {
+      matchesBySentenceId.set(
+        s.id,
+        shiftCachedSentenceMatches(cached, s.start)
+      );
+    } else {
+      uncached.push(s);
+    }
+  }
+
+  if (uncached.length > 0) {
+    const { systemInstruction, userText } =
+      self.RightGrammerAI.buildGeminiPrompt(uncached, {
+        language,
+        isShortSearchInput,
+        personalDictionary: Array.isArray(settings.personalDictionary)
+          ? settings.personalDictionary
+          : [],
+      });
+
+    const gemRes = await callGeminiGenerateContent(
+      apiKey,
+      systemInstruction,
+      userText
+    );
+    if (!gemRes.ok) {
+      return null;
+    }
+
+    const parsed = self.RightGrammerAI.parseGeminiJson(gemRes.text);
+    if (!parsed) {
+      return null;
+    }
+
+    const returnedMap = new Map();
+    for (const item of parsed.sentences) {
+      if (item && typeof item.id === "number") {
+        returnedMap.set(item.id, item);
+      }
+    }
+
+    for (let i = 0; i < uncached.length; i++) {
+      const s = uncached[i];
+      const item = returnedMap.get(s.id);
+      let relMatches = [];
+      if (item && typeof item.corrected === "string") {
+        relMatches = self.RightGrammerAI.alignSentenceDiff(
+          s.text,
+          0,
+          item.corrected,
+          item.explanation,
+          item.wordNotes
+        );
+      }
+      const cacheKey = `${language}::${shortFlag}::${s.text}`;
+      setLruCache(
+        aiSentenceCache,
+        cacheKey,
+        relMatches,
+        AI_SENTENCE_CACHE_LIMIT
+      );
+      matchesBySentenceId.set(
+        s.id,
+        shiftCachedSentenceMatches(relMatches, s.start)
+      );
+    }
+  }
+
+  const allMatches = [];
+  for (let i = 0; i < sentences.length; i++) {
+    const list = matchesBySentenceId.get(sentences[i].id);
+    if (list && list.length > 0) {
+      allMatches.push(...list);
+    }
+  }
+
+  return { ok: true, matches: allMatches, mode: "ai" };
+}
 
 async function fetchLanguageTool(text, language) {
   const body = new URLSearchParams({
@@ -126,15 +361,25 @@ async function handleCheckGrammar(payload) {
     typeof payload?.language === "string" && payload.language.trim()
       ? payload.language.trim()
       : "en-US";
+  const isShortSearchInput = Boolean(payload?.isShortSearchInput);
   const text = truncateAtWordBoundary(rawText, MAX_CHECK_LENGTH);
-  const cacheKey = `${language}::${text}`;
-
-  const cached = getLruCache(grammarCache, cacheKey);
-  if (cached) {
-    return { ok: true, ...cached };
-  }
 
   try {
+    const aiResult = await checkWithAiSentences(
+      text,
+      language,
+      isShortSearchInput
+    ).catch(() => null);
+    if (aiResult && aiResult.ok) {
+      return aiResult;
+    }
+
+    const cacheKey = `${language}::${text}`;
+    const cached = getLruCache(grammarCache, cacheKey);
+    if (cached) {
+      return { ok: true, ...cached };
+    }
+
     const hasHebrew = HAS_HEBREW_RE.test(text);
 
     if (language === "he") {
@@ -196,6 +441,44 @@ async function handleCheckGrammar(payload) {
     return {
       ok: false,
       error: err?.message || "Network error while checking grammar",
+    };
+  }
+}
+
+async function handleTestGeminiKey(payload) {
+  const apiKey = String(payload?.apiKey || "").trim();
+  if (!apiKey) {
+    return { ok: false, error: "Please enter a Gemini API key first." };
+  }
+
+  try {
+    const res = await callGeminiGenerateContent(
+      apiKey,
+      'Return JSON: {"ok":true}',
+      "ping"
+    );
+    if (res.ok) {
+      return { ok: true, model: res.model };
+    }
+    if (res.status === 400 || res.status === 401 || res.status === 403) {
+      return {
+        ok: false,
+        status: res.status,
+        error: "Invalid or unauthorized API key.",
+      };
+    }
+    if (res.status === 429) {
+      return {
+        ok: false,
+        status: 429,
+        error: "Rate limit reached — key looks valid, try again shortly.",
+      };
+    }
+    return { ok: false, status: res.status, error: res.error };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err?.message || "Network error while validating key.",
     };
   }
 }
@@ -278,6 +561,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === "GET_DEFINITION") {
     handleGetDefinition(message).then(sendResponse);
+    return true;
+  }
+
+  if (message.type === "TEST_GEMINI_KEY") {
+    handleTestGeminiKey(message).then(sendResponse);
     return true;
   }
 

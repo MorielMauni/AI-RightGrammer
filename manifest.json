@@ -10,7 +10,8 @@
   "host_permissions": [
     "https://api.languagetool.org/*",
     "https://api.dictionaryapi.dev/*",
-    "https://he.wiktionary.org/*"
+    "https://he.wiktionary.org/*",
+    "https://generativelanguage.googleapis.com/*"
   ],
   "background": {
     "service_worker": "src/background.js"
