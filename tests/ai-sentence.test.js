@@ -114,11 +114,17 @@ test("shiftMatchesAfterEdit updates enclosing sentenceFix cleanly after single-w
   assert.equal(shifted[0].sentenceFix.correctedText, "Hello, how are you?");
 });
 
-test("parseGeminiJson handles raw JSON and markdown fenced JSON safely", () => {
+test("parseGeminiJson handles raw JSON, top-level arrays, string IDs, and markdown fenced JSON safely", () => {
   const fenced = '```json\n{"sentences":[{"id":0,"corrected":"Hello, how are you?"}]}\n```';
   const parsed = AI.parseGeminiJson(fenced);
   assert.equal(parsed.sentences[0].corrected, "Hello, how are you?");
   assert.equal(AI.parseGeminiJson("not json"), null);
+
+  const topArray = '[{"id":"0","corrected":"Why is it so slow?","explanation":"Fixed wording."}]';
+  const parsedArr = AI.parseGeminiJson(topArray);
+  assert.equal(parsedArr.sentences.length, 1);
+  assert.equal(parsedArr.sentences[0].id, 0);
+  assert.equal(parsedArr.sentences[0].corrected, "Why is it so slow?");
 });
 
 test("extractRecommendedModelFromError parses replacement model hint from API error", () => {

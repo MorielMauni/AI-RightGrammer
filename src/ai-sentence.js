@@ -84,6 +84,25 @@
     return results;
   }
 
+  const GEMINI_RESPONSE_SCHEMA = {
+    type: "OBJECT",
+    properties: {
+      sentences: {
+        type: "ARRAY",
+        items: {
+          type: "OBJECT",
+          properties: {
+            id: { type: "INTEGER" },
+            corrected: { type: "STRING" },
+            explanation: { type: "STRING" },
+          },
+          required: ["id", "corrected", "explanation"],
+        },
+      },
+    },
+    required: ["sentences"],
+  };
+
   function buildGeminiPrompt(sentences, options = {}) {
     const language = options.language || "en-US";
     const isShortSearchInput = Boolean(options.isShortSearchInput);
@@ -98,20 +117,22 @@
 
     const punctuationRule = isShortSearchInput
       ? "The user is typing in a short single-line input/search box: fix capitalization, commas, apostrophes, and question marks ('?'), but do NOT force a trailing period ('.') onto short non-question phrases."
-      : "Fix capitalization, commas, apostrophes, question marks ('?'), and ending periods ('.') appropriately for full sentences.";
+      : "Fix capitalization, commas, apostrophes, question marks ('?'), and ending periods ('.') appropriately for full sentences. Do NOT force a trailing period onto a standalone single-word line (e.g. 'enciclopedia' -> 'encyclopedia').";
 
     const systemInstruction = [
-      "You are RightGrammer AI, a context-aware spelling, grammar, and punctuation assistant.",
-      "Read each sentence holistically to understand what the user INTENDED to say, even when multiple words are garbled or phonetically mistyped (for example: 'Hellu hoi are joi' -> 'Hello, how are you?', or Hebrew 'שלומ מה שלומח היום' -> 'שלום, מה שלומך היום?').",
+      "You are RightGrammer AI, a fast context-aware spelling, grammar, and punctuation assistant.",
+      "Read each sentence holistically to infer what the user INTENDED to say, even when multiple words are garbled, missing a short helper word, or missing punctuation:",
+      "- 'Hellu hoi are joi' -> 'Hello, how are you?'",
+      "- 'why it so bllow to fis the sentence' -> 'Why is it so slow to fix the sentence?'",
+      "- 'dis is a ttest of the usage of the grammar app' -> 'This is a test of the usage of the grammar app.'",
+      "- 'שלומ מה שלומח היום' -> 'שלום, מה שלומך היום?'",
       "Rules:",
-      "1. Keep the user's original language, wording, and casual or formal tone. Do NOT rewrite their style into stiff or verbose prose.",
+      "1. Keep the user's original language, wording, and casual/formal tone. Do NOT rewrite into stiff prose.",
       `2. ${punctuationRule}`,
       "3. Preserve @mentions, #hashtags, URLs, and code/identifiers.",
-      `4. Preferred language setting: ${language}. If a sentence is clearly in Hebrew or another language, correct it in that same language.`,
+      `4. Preferred language: ${language}. If a sentence is clearly in Hebrew or another language, correct it in that same language.`,
       dictLine,
-      "5. Return ONLY valid JSON with this exact schema:",
-      '{"sentences":[{"id":0,"corrected":"...","explanation":"Short clear explanation of what was fixed","wordNotes":[{"wrong":"...","right":"...","reason":"Short reason for this word"}]}]}',
-      "If a sentence is already completely correct, set corrected equal to the exact input sentence and wordNotes to [].",
+      "5. Return ONLY JSON: {\"sentences\":[{\"id\":0,\"corrected\":\"...\",\"explanation\":\"Concise 1-line summary of fixes\"}]}. If already correct, set corrected equal to the exact input.",
     ]
       .filter(Boolean)
       .join("\n");
@@ -130,14 +151,34 @@
     if (fenceMatch) {
       cleaned = fenceMatch[1].trim();
     }
+
     const firstBrace = cleaned.indexOf("{");
-    const lastBrace = cleaned.lastIndexOf("}");
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+    const firstBracket = cleaned.indexOf("[");
+    if (firstBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace)) {
+      const lastBracket = cleaned.lastIndexOf("]");
+      if (lastBracket > firstBracket) {
+        cleaned = cleaned.slice(firstBracket, lastBracket + 1);
+      }
+    } else if (firstBrace !== -1) {
+      const lastBrace = cleaned.lastIndexOf("}");
+      if (lastBrace > firstBrace) {
+        cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+      }
     }
+
     try {
-      const parsed = JSON.parse(cleaned);
+      let parsed = JSON.parse(cleaned);
+      if (Array.isArray(parsed)) {
+        parsed = { sentences: parsed };
+      }
       if (!parsed || !Array.isArray(parsed.sentences)) return null;
+      parsed.sentences = parsed.sentences
+        .filter((s) => s && typeof s.corrected === "string")
+        .map((s, idx) =>
+          Object.assign({}, s, {
+            id: s.id !== undefined && s.id !== null ? Number(s.id) : idx,
+          })
+        );
       return parsed;
     } catch {
       return null;
@@ -503,6 +544,7 @@
   }
 
   const exported = {
+    GEMINI_RESPONSE_SCHEMA,
     stripEdgePunctuation,
     splitIntoSentences,
     buildGeminiPrompt,

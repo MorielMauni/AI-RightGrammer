@@ -28,10 +28,13 @@
     }
   }
 
-  const DEBOUNCE_MS = 750;
-  const AI_DEBOUNCE_MS = 900;
-  const FOCUS_DEBOUNCE_MS = 180;
+  const DEBOUNCE_MID_WORD_MS = 500;
+  const DEBOUNCE_BOUNDARY_MS = 360;
+  const AI_DEBOUNCE_MID_WORD_MS = 580;
+  const AI_DEBOUNCE_BOUNDARY_MS = 420;
+  const FOCUS_DEBOUNCE_MS = 160;
   const HIDE_DELAY_MS = 180;
+  const SWITCH_DWELL_MS = 140;
   const HOST_ID = "rightgrammer-overlay-host";
 
   const state = {
@@ -43,8 +46,14 @@
     personalDictionary: new Set(),
   };
 
-  function getDebounceMs() {
-    return state.aiEnabled && state.hasApiKey ? AI_DEBOUNCE_MS : DEBOUNCE_MS;
+  function getDebounceMs(text) {
+    const isAi = state.aiEnabled && state.hasApiKey;
+    const atBoundary =
+      typeof text === "string" && /[\s.,!?;:]$/.test(text);
+    if (isAi) {
+      return atBoundary ? AI_DEBOUNCE_BOUNDARY_MS : AI_DEBOUNCE_MID_WORD_MS;
+    }
+    return atBoundary ? DEBOUNCE_BOUNDARY_MS : DEBOUNCE_MID_WORD_MS;
   }
 
   // Element -> { text, rawMatches, matches, ignoredKeys: Set, debounceTimer, requestSeq, rects }
@@ -58,6 +67,8 @@
 
   let activeTooltip = null; // { element, match, anchorRect, renderToken, dictWord }
   let hideTimer = null;
+  let switchTimer = null;
+  let pendingSwitch = null;
   let repositionRaf = null;
   let mouseRaf = null;
   let lastMouse = { x: -1, y: -1 };
@@ -184,14 +195,18 @@
       lastObservedText = currentText;
 
       const entry = getOrCreateEntry(el);
-      entry.matches = [];
-      entry.rects = [];
+      entry.matches = Utils.reconcileMatchesWithNewText(
+        entry.text,
+        currentText,
+        entry.matches
+      );
+      entry.text = currentText;
       if (activeTooltip && activeTooltip.element === el) {
         hideTooltip();
       } else {
         renderAllHighlights();
       }
-      scheduleCheck(el, getDebounceMs());
+      scheduleCheck(el, getDebounceMs(currentText));
     });
 
     activeEditorObserver.observe(el, {
@@ -459,6 +474,13 @@
       .rg-action-btn:hover {
         background: #f1f5f9;
         color: #0f172a;
+      }
+
+      .rg-ai-tip {
+        margin-top: 6px;
+        font-size: 11px;
+        color: #6366f1;
+        text-align: center;
       }
     `;
 
@@ -735,8 +757,17 @@
     }
   }
 
+  function clearSwitchTimer() {
+    if (switchTimer) {
+      clearTimeout(switchTimer);
+      switchTimer = null;
+    }
+    pendingSwitch = null;
+  }
+
   function scheduleHideTooltip() {
     clearHideTimer();
+    clearSwitchTimer();
     hideTimer = setTimeout(() => {
       if (!isHoveringTooltip) {
         hideTooltip();
@@ -746,6 +777,7 @@
 
   function hideTooltip() {
     clearHideTimer();
+    clearSwitchTimer();
     if (!tooltipEl) return;
     tooltipEl.hidden = true;
     activeTooltip = null;
@@ -757,6 +789,7 @@
     if (!tooltipEl || tooltipEl.hidden) return;
     const tipRect = tooltipEl.getBoundingClientRect();
     const margin = 8;
+    const gap = 4;
 
     let left = anchorRect.left;
     if (left + tipRect.width > window.innerWidth - margin) {
@@ -764,9 +797,9 @@
     }
     left = Math.max(margin, left);
 
-    let top = anchorRect.bottom + margin;
+    let top = anchorRect.bottom + gap;
     if (top + tipRect.height > window.innerHeight - margin) {
-      const aboveTop = anchorRect.top - tipRect.height - margin;
+      const aboveTop = anchorRect.top - tipRect.height - gap;
       if (aboveTop >= margin) {
         top = aboveTop;
       } else {
@@ -778,8 +811,18 @@
     tooltipEl.style.top = `${Math.round(top)}px`;
   }
 
+  function isPointInCorridor(x, y, anchorRect) {
+    if (!tooltipEl || tooltipEl.hidden || !anchorRect) return false;
+    const tipRect = tooltipEl.getBoundingClientRect();
+    const minX = Math.min(anchorRect.left, tipRect.left) - 6;
+    const maxX = Math.max(anchorRect.right, tipRect.right) + 6;
+    const minY = Math.min(anchorRect.top, tipRect.top) - 4;
+    const maxY = Math.max(anchorRect.bottom, tipRect.bottom) + 4;
+    return x >= minX && x <= maxX && y >= minY && y <= maxY;
+  }
+
   function fetchDefinitionIntoBox(word, dictBox, renderToken) {
-    if (!word) {
+    if (!word || !Utils.shouldLookupDefinition(word)) {
       dictBox.hidden = true;
       return;
     }
@@ -1032,6 +1075,14 @@
     actions.appendChild(dictBtn);
 
     tooltipEl.appendChild(actions);
+
+    if (state.aiEnabled && !state.hasApiKey) {
+      const aiTip = document.createElement("div");
+      aiTip.className = "rg-ai-tip";
+      aiTip.textContent =
+        "Tip: Add your free Gemini key in RightGrammer popup for AI sentence fixes";
+      tooltipEl.appendChild(aiTip);
+    }
 
     tooltipEl.hidden = false;
     positionTooltip(anchorRect);
@@ -1367,12 +1418,53 @@
     mouseRaf = window.requestAnimationFrame(() => {
       mouseRaf = null;
       if (!isSiteActive()) return;
-      if (isHoveringTooltip) return;
+      if (isHoveringTooltip) {
+        clearHideTimer();
+        clearSwitchTimer();
+        return;
+      }
 
       const hit = hitTest(lastMouse.x, lastMouse.y);
+
+      if (!activeTooltip) {
+        if (hit) {
+          showTooltip(hit.element, hit.match, hit.rect);
+        }
+        return;
+      }
+
+      // Same word or inside the mouse corridor between word and tooltip -> keep open
+      if (hit && hit.match.id === activeTooltip.match.id) {
+        clearHideTimer();
+        clearSwitchTimer();
+        return;
+      }
+
+      if (isPointInCorridor(lastMouse.x, lastMouse.y, activeTooltip.anchorRect)) {
+        clearHideTimer();
+        if (hit && hit.match.id !== activeTooltip.match.id) {
+          if (!pendingSwitch || pendingSwitch.match.id !== hit.match.id) {
+            clearSwitchTimer();
+            pendingSwitch = hit;
+            switchTimer = setTimeout(() => {
+              const target = pendingSwitch;
+              switchTimer = null;
+              pendingSwitch = null;
+              if (target && !isHoveringTooltip) {
+                showTooltip(target.element, target.match, target.rect);
+              }
+            }, SWITCH_DWELL_MS);
+          }
+        } else {
+          clearSwitchTimer();
+        }
+        return;
+      }
+
+      clearSwitchTimer();
       if (hit) {
         showTooltip(hit.element, hit.match, hit.rect);
-      } else if (activeTooltip) {
+      } else {
         scheduleHideTooltip();
       }
     });
@@ -1412,11 +1504,16 @@
 
     ensureOverlayMount(root);
     attachEditorObserver(root);
-    lastObservedText = getElementText(root);
+    const currentText = getElementText(root);
+    lastObservedText = currentText;
 
     const entry = getOrCreateEntry(root);
-    entry.matches = [];
-    entry.rects = [];
+    entry.matches = Utils.reconcileMatchesWithNewText(
+      entry.text,
+      currentText,
+      entry.matches
+    );
+    entry.text = currentText;
 
     if (activeTooltip && activeTooltip.element === root) {
       hideTooltip();
@@ -1424,7 +1521,7 @@
       renderAllHighlights();
     }
 
-    scheduleCheck(root, getDebounceMs());
+    scheduleCheck(root, getDebounceMs(currentText));
   }
 
   function handleKeyUp(e) {
@@ -1438,14 +1535,18 @@
     const entry = getOrCreateEntry(root);
     if (currentText !== entry.text && currentText !== lastObservedText) {
       lastObservedText = currentText;
-      entry.matches = [];
-      entry.rects = [];
+      entry.matches = Utils.reconcileMatchesWithNewText(
+        entry.text,
+        currentText,
+        entry.matches
+      );
+      entry.text = currentText;
       if (activeTooltip && activeTooltip.element === root) {
         hideTooltip();
       } else {
         renderAllHighlights();
       }
-      scheduleCheck(root, getDebounceMs());
+      scheduleCheck(root, getDebounceMs(currentText));
     }
   }
 
@@ -1593,6 +1694,7 @@
 
   function teardownInstance() {
     clearHideTimer();
+    clearSwitchTimer();
     if (repositionRaf) {
       window.cancelAnimationFrame(repositionRaf);
       repositionRaf = null;

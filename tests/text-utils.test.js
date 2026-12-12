@@ -279,3 +279,39 @@ test("manifest.json is valid and all referenced files and icons exist on disk", 
     assert.ok(fs.statSync(absPath).size > 0, `Empty file: ${relPath}`);
   }
 });
+
+test("reconcileMatchesWithNewText keeps unaffected highlights alive and shifts downstream offsets", () => {
+  const oldText = "dis is a ttest\nwhy it so bllow";
+  const newText = "dis is a ttest\nwhy it so blloww";
+  const matches = [
+    { id: "1", offset: 0, length: 3, flaggedText: "dis" },
+    { id: "2", offset: 9, length: 5, flaggedText: "ttest" },
+    { id: "3", offset: 25, length: 5, flaggedText: "bllow" },
+  ];
+
+  const reconciled = Utils.reconcileMatchesWithNewText(oldText, newText, matches);
+  assert.equal(reconciled.length, 2);
+  assert.equal(reconciled[0].flaggedText, "dis");
+  assert.equal(reconciled[0].offset, 0);
+  assert.equal(reconciled[1].flaggedText, "ttest");
+  assert.equal(reconciled[1].offset, 9);
+
+  // Typing at the start shifts downstream matches
+  const shiftedDown = Utils.reconcileMatchesWithNewText(
+    "hello ttest",
+    "hi hello ttest",
+    [{ id: "4", offset: 6, length: 5, flaggedText: "ttest" }]
+  );
+  assert.equal(shiftedDown.length, 1);
+  assert.equal(shiftedDown[0].offset, 9);
+});
+
+test("shouldLookupDefinition skips acronyms, contractions, and single-char words", () => {
+  assert.equal(Utils.shouldLookupDefinition("AI"), false);
+  assert.equal(Utils.shouldLookupDefinition("API"), false);
+  assert.equal(Utils.shouldLookupDefinition("don't"), false);
+  assert.equal(Utils.shouldLookupDefinition("a"), false);
+  assert.equal(Utils.shouldLookupDefinition("encyclopedia"), true);
+  assert.equal(Utils.shouldLookupDefinition("test,"), true);
+  assert.equal(Utils.shouldLookupDefinition("שלום"), true);
+});

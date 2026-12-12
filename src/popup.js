@@ -18,11 +18,13 @@
   const dictCount = document.getElementById("dictCount");
 
   let currentHostname = null;
+  let keySaveTimer = null;
   let currentState = {
     enabled: true,
     language: "en-US",
     aiEnabled: true,
     geminiApiKey: "",
+    aiLastStatus: null,
     disabledDomains: [],
     personalDictionary: [],
   };
@@ -42,11 +44,11 @@
       return;
     }
     if (currentState.aiEnabled && currentState.geminiApiKey.trim()) {
-      statusBadge.textContent = "AI Active";
+      statusBadge.textContent = "✨ AI Active";
       statusBadge.className = "status-badge status-ai";
       return;
     }
-    statusBadge.textContent = "Active";
+    statusBadge.textContent = "Classic Mode";
     statusBadge.className = "status-badge status-active";
   }
 
@@ -69,6 +71,20 @@
     } else if (!currentState.aiEnabled) {
       aiStatus.textContent = "AI paused — using Classic mode";
       aiStatus.className = "ai-status";
+    } else if (
+      currentState.aiLastStatus &&
+      currentState.aiLastStatus.ok === false &&
+      currentState.aiLastStatus.error
+    ) {
+      aiStatus.textContent = `AI fallback: ${currentState.aiLastStatus.error}`;
+      aiStatus.className = "ai-status ai-status-err";
+    } else if (
+      currentState.aiLastStatus &&
+      currentState.aiLastStatus.ok === true &&
+      currentState.aiLastStatus.model
+    ) {
+      aiStatus.textContent = `✓ Connected (${currentState.aiLastStatus.model})`;
+      aiStatus.className = "ai-status ai-status-ok";
     } else {
       aiStatus.textContent = "✓ AI Sentence Mode ready";
       aiStatus.className = "ai-status ai-status-ok";
@@ -159,6 +175,7 @@
           "language",
           "aiEnabled",
           "geminiApiKey",
+          "aiLastStatus",
           "disabledDomains",
           "personalDictionary",
         ],
@@ -170,6 +187,10 @@
               typeof data.aiEnabled === "boolean" ? data.aiEnabled : true,
             geminiApiKey:
               typeof data.geminiApiKey === "string" ? data.geminiApiKey : "",
+            aiLastStatus:
+              data.aiLastStatus && typeof data.aiLastStatus === "object"
+                ? data.aiLastStatus
+                : null,
             disabledDomains: Array.isArray(data.disabledDomains)
               ? data.disabledDomains
               : [],
@@ -210,19 +231,38 @@
       updateAiStatus();
     });
 
-    apiKeyForm.addEventListener("submit", (e) => {
-      e.preventDefault();
+    apiKeyInput.addEventListener("input", () => {
       const key = apiKeyInput.value.trim();
       currentState.geminiApiKey = key;
+      if (keySaveTimer) clearTimeout(keySaveTimer);
+      keySaveTimer = setTimeout(() => {
+        chrome.storage.local.set({ geminiApiKey: key, aiLastStatus: null });
+        currentState.aiLastStatus = null;
+        updateStatusBadge();
+        updateAiStatus();
+      }, 200);
+    });
+
+    apiKeyForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (keySaveTimer) {
+        clearTimeout(keySaveTimer);
+        keySaveTimer = null;
+      }
+      const key = apiKeyInput.value.trim();
+      currentState.geminiApiKey = key;
+      chrome.storage.local.set({ geminiApiKey: key });
 
       if (!key) {
-        chrome.storage.local.set({ geminiApiKey: "" });
+        chrome.storage.local.set({ geminiApiKey: "", aiLastStatus: null });
+        currentState.aiLastStatus = null;
         updateStatusBadge();
         updateAiStatus();
         return;
       }
 
       saveKeyBtn.disabled = true;
+      updateStatusBadge();
       updateAiStatus("Checking key…");
 
       chrome.runtime.sendMessage(
@@ -230,20 +270,18 @@
         (res) => {
           saveKeyBtn.disabled = false;
           if (chrome.runtime.lastError) {
-            chrome.storage.local.set({ geminiApiKey: key });
             updateStatusBadge();
             updateAiStatus("Key saved (could not verify right now)");
             return;
           }
           if (res && res.ok) {
-            chrome.storage.local.set({ geminiApiKey: key });
+            currentState.aiLastStatus = { ok: true, model: res.model, error: "" };
             updateStatusBadge();
             updateAiStatus(`✓ Connected (${res.model})`, "ok");
           } else {
-            updateAiStatus(
-              (res && res.error) || "Invalid API key",
-              "err"
-            );
+            const errMsg = (res && res.error) || "Invalid API key";
+            currentState.aiLastStatus = { ok: false, error: errMsg };
+            updateAiStatus(errMsg, "err");
           }
         }
       );

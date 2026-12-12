@@ -165,6 +165,18 @@
     return word.replace(EDGE_PUNCT_RE, "");
   }
 
+  /**
+   * Decide whether a suggestion word should be looked up in the dictionary.
+   * Skips 1-char words, ALL-CAPS acronyms (e.g. "AI", "API"), and contractions.
+   */
+  function shouldLookupDefinition(rawWord) {
+    const cleaned = stripEdgePunctuation(String(rawWord || "").trim());
+    if (!cleaned || cleaned.length <= 1) return false;
+    if (/^[A-Z]{2,6}$/.test(cleaned)) return false;
+    if (/['\u2019]/.test(cleaned) && /[a-zA-Z]/.test(cleaned)) return false;
+    return true;
+  }
+
   function makeIgnoreKey(offset, length, flaggedText) {
     return `${offset}:${length}:${flaggedText}`;
   }
@@ -383,6 +395,63 @@
   }
 
   /**
+   * Keep existing highlights alive while typing by finding the changed word span
+   * between oldText and newText, clearing only matches touching that word, and
+   * shifting all downstream matches by delta.
+   */
+  function reconcileMatchesWithNewText(oldText, newText, matches) {
+    if (oldText === newText) return Array.isArray(matches) ? matches : [];
+    if (
+      typeof newText !== "string" ||
+      !newText.trim() ||
+      !Array.isArray(matches) ||
+      matches.length === 0
+    ) {
+      return [];
+    }
+    if (typeof oldText !== "string") return [];
+
+    const minLen = Math.min(oldText.length, newText.length);
+    let pref = 0;
+    while (pref < minLen && oldText[pref] === newText[pref]) {
+      pref++;
+    }
+
+    let suff = 0;
+    const maxSuff = minLen - pref;
+    while (
+      suff < maxSuff &&
+      oldText[oldText.length - 1 - suff] === newText[newText.length - 1 - suff]
+    ) {
+      suff++;
+    }
+
+    let editStart = pref;
+    let oldEditEnd = oldText.length - suff;
+
+    while (editStart > 0 && !/\s/.test(oldText[editStart - 1])) {
+      editStart--;
+    }
+    while (oldEditEnd < oldText.length && !/\s/.test(oldText[oldEditEnd])) {
+      oldEditEnd++;
+    }
+
+    const removedLength = Math.max(0, oldEditEnd - editStart);
+    const tailLen = oldText.length - oldEditEnd;
+    const newEditEnd = Math.max(editStart, newText.length - tailLen);
+    const insertedLength = Math.max(0, newEditEnd - editStart);
+    const replacementSlice = newText.slice(editStart, newEditEnd);
+
+    return shiftMatchesAfterEdit(
+      matches,
+      editStart,
+      removedLength,
+      insertedLength,
+      replacementSlice
+    );
+  }
+
+  /**
    * Walk a contenteditable root DOM tree and build a flat plain-text string
    * alongside text-node offset segments for exact Range reconstruction.
    */
@@ -526,10 +595,12 @@
     closestAcrossShadow,
     getEditableRoot,
     stripEdgePunctuation,
+    shouldLookupDefinition,
     makeIgnoreKey,
     normalizeMatches,
     applyTextReplacement,
     shiftMatchesAfterEdit,
+    reconcileMatchesWithNewText,
     buildTextMap,
     findDomRangePoints,
     parseDictionaryResponse,

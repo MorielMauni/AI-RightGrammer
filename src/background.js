@@ -114,46 +114,94 @@ function isModelUnavailableError(status, errMsg) {
   );
 }
 
-async function tryGeminiModel(model, apiKey, payload) {
-  const res = await fetch(
-    `${GEMINI_API_BASE}/models/${encodeURIComponent(model)}:generateContent`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      body: JSON.stringify(payload),
-    }
-  );
+const GEMINI_TIMEOUT_MS = 6000;
 
-  if (res.ok) {
-    const data = await res.json();
-    const text = self.RightGrammerAI.extractGeminiResponseText(data);
-    return { ok: true, model, text };
+function buildGeminiPayload(model, systemInstruction, userText, options = {}) {
+  const generationConfig = {
+    temperature: 0.1,
+    responseMimeType: "application/json",
+    maxOutputTokens: 1024,
+  };
+
+  if (options.useSchema && self.RightGrammerAI.GEMINI_RESPONSE_SCHEMA) {
+    generationConfig.responseSchema = self.RightGrammerAI.GEMINI_RESPONSE_SCHEMA;
   }
 
-  const errBody = await res.json().catch(() => null);
-  const errMsg = errBody?.error?.message || `HTTP ${res.status}`;
-  return { ok: false, status: res.status, error: errMsg };
+  if (/^gemini-3/i.test(model) && options.useThinkingConfig !== false) {
+    generationConfig.thinkingConfig = { thinkingLevel: "LOW" };
+  }
+
+  return {
+    system_instruction: { parts: [{ text: systemInstruction }] },
+    contents: [{ role: "user", parts: [{ text: userText }] }],
+    generationConfig,
+  };
 }
 
-async function callGeminiGenerateContent(apiKey, systemInstruction, userText) {
+async function tryGeminiModel(model, apiKey, systemInstruction, userText, options = {}) {
+  const attemptFetch = async (payload) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+    try {
+      const res = await fetch(
+        `${GEMINI_API_BASE}/models/${encodeURIComponent(model)}:generateContent`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        }
+      );
+
+      if (res.ok) {
+        const data = await res.json();
+        const text = self.RightGrammerAI.extractGeminiResponseText(data);
+        return { ok: true, model, text };
+      }
+
+      const errBody = await res.json().catch(() => null);
+      const errMsg = errBody?.error?.message || `HTTP ${res.status}`;
+      return { ok: false, status: res.status, error: errMsg };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        error: err?.name === "AbortError" ? "Gemini request timed out" : err?.message || "Network error",
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const payload = buildGeminiPayload(model, systemInstruction, userText, options);
+  const first = await attemptFetch(payload);
+  if (first.ok) return first;
+
+  // Retry once with basic generationConfig if model rejected thinkingConfig or responseSchema
+  if (
+    first.status === 400 &&
+    /thinkingConfig|thinkingLevel|responseSchema|response_schema/i.test(first.error || "")
+  ) {
+    const basicPayload = buildGeminiPayload(model, systemInstruction, userText, {
+      useSchema: false,
+      useThinkingConfig: false,
+    });
+    return attemptFetch(basicPayload);
+  }
+
+  return first;
+}
+
+async function callGeminiGenerateContent(apiKey, systemInstruction, userText, options = {}) {
   const queue = discoveredFlashModel
     ? [
         discoveredFlashModel,
         ...PREFERRED_GEMINI_MODELS.filter((m) => m !== discoveredFlashModel),
       ]
     : [...PREFERRED_GEMINI_MODELS];
-
-  const payload = {
-    system_instruction: { parts: [{ text: systemInstruction }] },
-    contents: [{ role: "user", parts: [{ text: userText }] }],
-    generationConfig: {
-      temperature: 0.1,
-      responseMimeType: "application/json",
-    },
-  };
 
   const triedModels = new Set();
   let lastError = { ok: false, status: 500, error: "Gemini API unavailable" };
@@ -163,7 +211,13 @@ async function callGeminiGenerateContent(apiKey, systemInstruction, userText) {
     if (!model || triedModels.has(model)) continue;
     triedModels.add(model);
 
-    const attempt = await tryGeminiModel(model, apiKey, payload);
+    const attempt = await tryGeminiModel(
+      model,
+      apiKey,
+      systemInstruction,
+      userText,
+      options
+    );
     if (attempt.ok) {
       discoveredFlashModel = model;
       return attempt;
@@ -191,7 +245,13 @@ async function callGeminiGenerateContent(apiKey, systemInstruction, userText) {
     const candidate = topCandidates[i];
     if (triedModels.has(candidate)) continue;
     triedModels.add(candidate);
-    const attempt = await tryGeminiModel(candidate, apiKey, payload);
+    const attempt = await tryGeminiModel(
+      candidate,
+      apiKey,
+      systemInstruction,
+      userText,
+      options
+    );
     if (attempt.ok) {
       discoveredFlashModel = candidate;
       return attempt;
@@ -271,9 +331,13 @@ async function checkWithAiSentences(text, language, isShortSearchInput) {
     const gemRes = await callGeminiGenerateContent(
       apiKey,
       systemInstruction,
-      userText
+      userText,
+      { useSchema: true }
     );
     if (!gemRes.ok) {
+      chrome.storage.local.set({
+        aiLastStatus: { ok: false, error: gemRes.error || "Gemini error" },
+      });
       return null;
     }
 
@@ -281,6 +345,10 @@ async function checkWithAiSentences(text, language, isShortSearchInput) {
     if (!parsed) {
       return null;
     }
+
+    chrome.storage.local.set({
+      aiLastStatus: { ok: true, model: gemRes.model, error: "" },
+    });
 
     const returnedMap = new Map();
     for (const item of parsed.sentences) {
@@ -291,7 +359,11 @@ async function checkWithAiSentences(text, language, isShortSearchInput) {
 
     for (let i = 0; i < uncached.length; i++) {
       const s = uncached[i];
-      const item = returnedMap.get(s.id);
+      const item =
+        returnedMap.get(s.id) ||
+        (uncached.length === 1 && parsed.sentences.length === 1
+          ? parsed.sentences[0]
+          : null);
       let relMatches = [];
       if (item && typeof item.corrected === "string") {
         relMatches = self.RightGrammerAI.alignSentenceDiff(
@@ -465,12 +537,20 @@ async function handleTestGeminiKey(payload) {
     const res = await callGeminiGenerateContent(
       apiKey,
       'Return JSON: {"ok":true}',
-      "ping"
+      "ping",
+      { useSchema: false }
     );
     if (res.ok) {
+      await chrome.storage.local.set({
+        geminiApiKey: apiKey,
+        aiLastStatus: { ok: true, model: res.model, error: "" },
+      });
       return { ok: true, model: res.model };
     }
     if (res.status === 400 || res.status === 401 || res.status === 403) {
+      await chrome.storage.local.set({
+        aiLastStatus: { ok: false, error: "Invalid or unauthorized API key." },
+      });
       return {
         ok: false,
         status: res.status,
@@ -478,12 +558,21 @@ async function handleTestGeminiKey(payload) {
       };
     }
     if (res.status === 429) {
+      await chrome.storage.local.set({
+        aiLastStatus: {
+          ok: false,
+          error: "Rate limit reached — key looks valid, try again shortly.",
+        },
+      });
       return {
         ok: false,
         status: 429,
         error: "Rate limit reached — key looks valid, try again shortly.",
       };
     }
+    await chrome.storage.local.set({
+      aiLastStatus: { ok: false, error: res.error || "Gemini error" },
+    });
     return { ok: false, status: res.status, error: res.error };
   } catch (err) {
     return {
@@ -507,9 +596,12 @@ async function fetchHebrewWiktionaryEntry(word) {
 }
 
 async function handleGetDefinition(payload) {
-  const clean = String(payload?.word || "")
-    .trim()
-    .toLowerCase();
+  const rawWord = String(payload?.word || "").trim();
+  if (!self.RightGrammerUtils.shouldLookupDefinition(rawWord)) {
+    return { ok: true, entry: null };
+  }
+
+  const clean = self.RightGrammerUtils.stripEdgePunctuation(rawWord).toLowerCase();
   if (!clean) {
     return { ok: true, entry: null };
   }
