@@ -4,7 +4,7 @@ RightGrammer checks your grammar and spelling as you type across `<textarea>`, `
 
 ## Features
 
-- **✨ AI Sentence Mode (Toggleable)**: Powered by Google's free-tier Gemini API (`gemini-2.5-flash-lite` / Flash). Understands the full sentence meaning, context, and punctuation (for example, turning `"Hellu hoi are joi"` into `"Hello, how are you?"`), highlights each faulty word in red with contextual suggestions, and adds a 1-click **"✨ Fix whole sentence"** button in the hover card. Automatically falls back to Classic Mode if AI Mode is toggled off, no key is set, or rate-limited.
+- **✨ AI Sentence Mode (Toggleable)**: Powered by Google's free-tier Gemini API (`gemini-3.8-flash`). Understands the full sentence meaning, context, and punctuation (for example, turning `"Hellu hoi are joi"` into `"Hello, how are you?"`), highlights each faulty word in red with contextual suggestions, and adds a 1-click **"✨ Fix whole sentence"** button in the hover card. Automatically falls back to Classic Mode if AI Mode is toggled off, no key is set, or rate-limited.
 - **Classic Mode (Zero Setup)**: Uses LanguageTool API + the bundled offline Hspell `he_IL` morphological spellchecker and Hebrew grammar rules.
 - **Hebrew (`עברית`) & Multi-Language Support**: Includes offline Hebrew spelling, Hebrew grammar rules, and Hebrew Wiktionary definitions (`he.wiktionary.org`) with RTL tooltip layout, alongside English, Auto-detect (including mixed Hebrew + English), Spanish, French, German, and more.
 - **Broad Website & Shadow DOM Compatibility**: Pierces Shadow DOM boundaries (e.g. LinkedIn post modal), supports `MutationObserver`-backed rich-text frameworks, modal `<dialog>` top-layer overlays, and `designMode` iframes.

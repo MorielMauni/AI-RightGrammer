@@ -130,6 +130,11 @@
     if (fenceMatch) {
       cleaned = fenceMatch[1].trim();
     }
+    const firstBrace = cleaned.indexOf("{");
+    const lastBrace = cleaned.lastIndexOf("}");
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+    }
     try {
       const parsed = JSON.parse(cleaned);
       if (!parsed || !Array.isArray(parsed.sentences)) return null;
@@ -137,6 +142,57 @@
     } catch {
       return null;
     }
+  }
+
+  function extractRecommendedModelFromError(errMsg) {
+    if (typeof errMsg !== "string") return null;
+    const match = errMsg.match(/use\s+models\/([a-zA-Z0-9._-]+)/i);
+    return match ? match[1] : null;
+  }
+
+  function extractGeminiResponseText(apiData) {
+    const parts = apiData?.candidates?.[0]?.content?.parts;
+    if (!Array.isArray(parts)) return "";
+    return parts
+      .filter((p) => p && !p.thought && typeof p.text === "string")
+      .map((p) => p.text)
+      .join("");
+  }
+
+  function rankAvailableFlashModels(modelsList, excludedSet) {
+    if (!Array.isArray(modelsList)) return [];
+    const excluded = excludedSet instanceof Set ? excludedSet : new Set();
+    const SPECIALIZED_RE = /(tts|image|audio|embedding|imagen|veo|live|aqa|robotics)/i;
+
+    const candidates = [];
+    for (let i = 0; i < modelsList.length; i++) {
+      const m = modelsList[i];
+      if (!m || typeof m.name !== "string") continue;
+      const id = m.name.replace(/^models\//, "");
+      if (excluded.has(id)) continue;
+      if (!id.toLowerCase().includes("flash")) continue;
+      if (SPECIALIZED_RE.test(id)) continue;
+      if (
+        !Array.isArray(m.supportedGenerationMethods) ||
+        !m.supportedGenerationMethods.includes("generateContent")
+      ) {
+        continue;
+      }
+
+      const verMatch = id.match(/gemini-(\d+(?:\.\d+)?)/i);
+      const version = verMatch ? parseFloat(verMatch[1]) : 0;
+      const isLatest = id.toLowerCase().includes("latest") ? 1 : 0;
+      const isLite = id.toLowerCase().includes("lite") ? 1 : 0;
+      candidates.push({ id, version, isLatest, isLite });
+    }
+
+    candidates.sort((a, b) => {
+      if (b.version !== a.version) return b.version - a.version;
+      if (a.isLatest !== b.isLatest) return a.isLatest - b.isLatest;
+      return a.isLite - b.isLite;
+    });
+
+    return candidates.map((c) => c.id);
   }
 
   function tokenizeWithOffsets(sentence) {
@@ -451,6 +507,9 @@
     splitIntoSentences,
     buildGeminiPrompt,
     parseGeminiJson,
+    extractRecommendedModelFromError,
+    extractGeminiResponseText,
+    rankAvailableFlashModels,
     alignSentenceDiff,
   };
 

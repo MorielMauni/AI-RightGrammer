@@ -120,3 +120,41 @@ test("parseGeminiJson handles raw JSON and markdown fenced JSON safely", () => {
   assert.equal(parsed.sentences[0].corrected, "Hello, how are you?");
   assert.equal(AI.parseGeminiJson("not json"), null);
 });
+
+test("extractRecommendedModelFromError parses replacement model hint from API error", () => {
+  const msg =
+    "This model models/gemini-2.0-flash is no longer available. Please update your code to use models/gemini-3.8-flash for the latest features and improvements.";
+  assert.equal(AI.extractRecommendedModelFromError(msg), "gemini-3.8-flash");
+  assert.equal(AI.extractRecommendedModelFromError("Invalid API key"), null);
+});
+
+test("rankAvailableFlashModels prefers newest text Flash model and excludes specialized/tried ones", () => {
+  const models = [
+    { name: "models/gemini-2.0-flash", supportedGenerationMethods: ["generateContent"] },
+    { name: "models/gemini-3.8-flash-lite-tts", supportedGenerationMethods: ["generateContent"] },
+    { name: "models/gemini-3.8-flash", supportedGenerationMethods: ["generateContent"] },
+    { name: "models/gemini-3.8-flash-lite", supportedGenerationMethods: ["generateContent"] },
+    { name: "models/gemini-3.5-pro", supportedGenerationMethods: ["generateContent"] },
+  ];
+  const ranked = AI.rankAvailableFlashModels(models, new Set(["gemini-2.0-flash"]));
+  assert.deepEqual(ranked, ["gemini-3.8-flash", "gemini-3.8-flash-lite"]);
+});
+
+test("extractGeminiResponseText ignores thought parts and joins text parts", () => {
+  const apiData = {
+    candidates: [
+      {
+        content: {
+          parts: [
+            { thought: true, text: "thinking about grammar..." },
+            { text: '{"sentences":[{"id":0,"corrected":"Hello, how are you?"}]}' },
+          ],
+        },
+      },
+    ],
+  };
+  assert.equal(
+    AI.extractGeminiResponseText(apiData),
+    '{"sentences":[{"id":0,"corrected":"Hello, how are you?"}]}'
+  );
+});

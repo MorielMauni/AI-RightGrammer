@@ -6,9 +6,9 @@ const DICTIONARY_URL = "https://api.dictionaryapi.dev/api/v2/entries/en/";
 const HEBREW_WIKTIONARY_URL = "https://he.wiktionary.org/w/api.php";
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
 const PREFERRED_GEMINI_MODELS = [
-  "gemini-2.5-flash-lite",
-  "gemini-2.5-flash",
-  "gemini-2.0-flash",
+  "gemini-3.8-flash",
+  "gemini-3.8-flash-lite",
+  "gemini-flash-latest",
 ];
 
 const MAX_CHECK_LENGTH = 15000;
@@ -94,27 +94,52 @@ chrome.runtime.onInstalled.addListener(async () => {
   }
 });
 
-async function discoverFlashModel(apiKey) {
+async function discoverRankedFlashModels(apiKey, excludedSet) {
   const res = await fetch(`${GEMINI_API_BASE}/models`, {
     headers: { "x-goog-api-key": apiKey },
   });
-  if (!res.ok) return null;
+  if (!res.ok) return [];
   const data = await res.json();
-  const models = Array.isArray(data.models) ? data.models : [];
-  const candidate = models.find(
-    (m) =>
-      m &&
-      typeof m.name === "string" &&
-      m.name.toLowerCase().includes("flash") &&
-      Array.isArray(m.supportedGenerationMethods) &&
-      m.supportedGenerationMethods.includes("generateContent")
+  return self.RightGrammerAI.rankAvailableFlashModels(
+    data.models,
+    excludedSet
   );
-  if (!candidate) return null;
-  return candidate.name.replace(/^models\//, "");
+}
+
+function isModelUnavailableError(status, errMsg) {
+  if (status === 404 || status === 410) return true;
+  if (typeof errMsg !== "string") return false;
+  return /no longer available|not found|deprecated|not supported|update your code to use/i.test(
+    errMsg
+  );
+}
+
+async function tryGeminiModel(model, apiKey, payload) {
+  const res = await fetch(
+    `${GEMINI_API_BASE}/models/${encodeURIComponent(model)}:generateContent`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+
+  if (res.ok) {
+    const data = await res.json();
+    const text = self.RightGrammerAI.extractGeminiResponseText(data);
+    return { ok: true, model, text };
+  }
+
+  const errBody = await res.json().catch(() => null);
+  const errMsg = errBody?.error?.message || `HTTP ${res.status}`;
+  return { ok: false, status: res.status, error: errMsg };
 }
 
 async function callGeminiGenerateContent(apiKey, systemInstruction, userText) {
-  const modelsToTry = discoveredFlashModel
+  const queue = discoveredFlashModel
     ? [
         discoveredFlashModel,
         ...PREFERRED_GEMINI_MODELS.filter((m) => m !== discoveredFlashModel),
@@ -130,65 +155,50 @@ async function callGeminiGenerateContent(apiKey, systemInstruction, userText) {
     },
   };
 
+  const triedModels = new Set();
   let lastError = { ok: false, status: 500, error: "Gemini API unavailable" };
 
-  for (let i = 0; i < modelsToTry.length; i++) {
-    const model = modelsToTry[i];
-    const res = await fetch(
-      `${GEMINI_API_BASE}/models/${encodeURIComponent(model)}:generateContent`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": apiKey,
-        },
-        body: JSON.stringify(payload),
-      }
-    );
+  while (queue.length > 0) {
+    const model = queue.shift();
+    if (!model || triedModels.has(model)) continue;
+    triedModels.add(model);
 
-    if (res.ok) {
-      const data = await res.json();
-      const text =
-        data?.candidates?.[0]?.content?.parts
-          ?.map((p) => p.text || "")
-          .join("") || "";
-      return { ok: true, model, text };
+    const attempt = await tryGeminiModel(model, apiKey, payload);
+    if (attempt.ok) {
+      discoveredFlashModel = model;
+      return attempt;
     }
 
-    const errBody = await res.json().catch(() => null);
-    const errMsg = errBody?.error?.message || `HTTP ${res.status}`;
-    lastError = { ok: false, status: res.status, error: errMsg };
-
-    // Only try another model name on 404 (not found); stop immediately on auth/rate limit
-    if (res.status !== 404) {
+    lastError = attempt;
+    if (!isModelUnavailableError(attempt.status, attempt.error)) {
       return lastError;
+    }
+
+    const hinted = self.RightGrammerAI.extractRecommendedModelFromError(
+      attempt.error
+    );
+    if (hinted && !triedModels.has(hinted) && !queue.includes(hinted)) {
+      queue.unshift(hinted);
     }
   }
 
-  // All preferred model names returned 404 — discover an active flash model once
-  const discovered = await discoverFlashModel(apiKey).catch(() => null);
-  if (discovered && !modelsToTry.includes(discovered)) {
-    discoveredFlashModel = discovered;
-    const res = await fetch(
-      `${GEMINI_API_BASE}/models/${encodeURIComponent(
-        discovered
-      )}:generateContent`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": apiKey,
-        },
-        body: JSON.stringify(payload),
-      }
-    );
-    if (res.ok) {
-      const data = await res.json();
-      const text =
-        data?.candidates?.[0]?.content?.parts
-          ?.map((p) => p.text || "")
-          .join("") || "";
-      return { ok: true, model: discovered, text };
+  const discoveredList = await discoverRankedFlashModels(
+    apiKey,
+    triedModels
+  ).catch(() => []);
+  const topCandidates = discoveredList.slice(0, 3);
+  for (let i = 0; i < topCandidates.length; i++) {
+    const candidate = topCandidates[i];
+    if (triedModels.has(candidate)) continue;
+    triedModels.add(candidate);
+    const attempt = await tryGeminiModel(candidate, apiKey, payload);
+    if (attempt.ok) {
+      discoveredFlashModel = candidate;
+      return attempt;
+    }
+    lastError = attempt;
+    if (!isModelUnavailableError(attempt.status, attempt.error)) {
+      return lastError;
     }
   }
 
