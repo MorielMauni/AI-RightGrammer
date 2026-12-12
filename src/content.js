@@ -2,11 +2,31 @@
 (function () {
   "use strict";
 
-  if (window.__rightGrammerInjected) return;
+  if (window.__rightGrammerInjected) {
+    if (typeof window.__rightGrammerTeardown === "function") {
+      try {
+        window.__rightGrammerTeardown();
+      } catch {
+        // Ignore teardown errors from an invalidated instance
+      }
+    } else {
+      return;
+    }
+  }
   window.__rightGrammerInjected = true;
 
   const Utils = globalThis.RightGrammerUtils;
   if (!Utils) return;
+
+  function isExtensionContextValid() {
+    try {
+      return Boolean(
+        typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id
+      );
+    } catch {
+      return false;
+    }
+  }
 
   const DEBOUNCE_MS = 750;
   const AI_DEBOUNCE_MS = 900;
@@ -768,58 +788,73 @@
     dictBox.innerHTML = `<div class="rg-dict-head"><span class="rg-dict-word"></span></div><div class="rg-dict-def">Looking up meaning…</div>`;
     dictBox.querySelector(".rg-dict-word").textContent = word;
 
-    chrome.runtime.sendMessage(
-      { type: "GET_DEFINITION", word, language: state.language },
-      (res) => {
-        if (chrome.runtime.lastError) {
-          dictBox.hidden = true;
-          return;
+    if (!isExtensionContextValid()) {
+      dictBox.hidden = true;
+      teardownInstance();
+      return;
+    }
+
+    try {
+      chrome.runtime.sendMessage(
+        { type: "GET_DEFINITION", word, language: state.language },
+        (res) => {
+          if (!isExtensionContextValid()) {
+            teardownInstance();
+            return;
+          }
+          if (chrome.runtime.lastError) {
+            dictBox.hidden = true;
+            return;
+          }
+          if (!activeTooltip || activeTooltip.renderToken !== renderToken) return;
+
+          const entry = res && res.entry;
+          if (!entry || !entry.definition) {
+            dictBox.hidden = true;
+            return;
+          }
+
+          dictBox.hidden = false;
+          dictBox.replaceChildren();
+
+          const head = document.createElement("div");
+          head.className = "rg-dict-head";
+
+          const wordSpan = document.createElement("span");
+          wordSpan.className = "rg-dict-word";
+          wordSpan.textContent = entry.word || word;
+          head.appendChild(wordSpan);
+
+          if (entry.partOfSpeech) {
+            const posSpan = document.createElement("span");
+            posSpan.className = "rg-dict-pos";
+            posSpan.textContent = entry.partOfSpeech;
+            head.appendChild(posSpan);
+          }
+
+          if (entry.phonetic) {
+            const phonSpan = document.createElement("span");
+            phonSpan.className = "rg-dict-phonetic";
+            phonSpan.textContent = entry.phonetic;
+            head.appendChild(phonSpan);
+          }
+
+          const defDiv = document.createElement("div");
+          defDiv.className = "rg-dict-def";
+          defDiv.textContent = entry.definition;
+
+          dictBox.appendChild(head);
+          dictBox.appendChild(defDiv);
+
+          if (activeTooltip) {
+            positionTooltip(activeTooltip.anchorRect);
+          }
         }
-        if (!activeTooltip || activeTooltip.renderToken !== renderToken) return;
-
-        const entry = res && res.entry;
-        if (!entry || !entry.definition) {
-          dictBox.hidden = true;
-          return;
-        }
-
-        dictBox.hidden = false;
-        dictBox.replaceChildren();
-
-        const head = document.createElement("div");
-        head.className = "rg-dict-head";
-
-        const wordSpan = document.createElement("span");
-        wordSpan.className = "rg-dict-word";
-        wordSpan.textContent = entry.word || word;
-        head.appendChild(wordSpan);
-
-        if (entry.partOfSpeech) {
-          const posSpan = document.createElement("span");
-          posSpan.className = "rg-dict-pos";
-          posSpan.textContent = entry.partOfSpeech;
-          head.appendChild(posSpan);
-        }
-
-        if (entry.phonetic) {
-          const phonSpan = document.createElement("span");
-          phonSpan.className = "rg-dict-phonetic";
-          phonSpan.textContent = entry.phonetic;
-          head.appendChild(phonSpan);
-        }
-
-        const defDiv = document.createElement("div");
-        defDiv.className = "rg-dict-def";
-        defDiv.textContent = entry.definition;
-
-        dictBox.appendChild(head);
-        dictBox.appendChild(defDiv);
-
-        if (activeTooltip) {
-          positionTooltip(activeTooltip.anchorRect);
-        }
-      }
-    );
+      );
+    } catch {
+      dictBox.hidden = true;
+      teardownInstance();
+    }
   }
 
   function showTooltip(element, match, anchorRect) {
@@ -1193,9 +1228,18 @@
     if (!normalized) return;
 
     state.personalDictionary.add(normalized);
-    chrome.storage.local.set({
-      personalDictionary: Array.from(state.personalDictionary),
-    });
+    if (!isExtensionContextValid()) {
+      teardownInstance();
+      return;
+    }
+    try {
+      chrome.storage.local.set({
+        personalDictionary: Array.from(state.personalDictionary),
+      });
+    } catch {
+      teardownInstance();
+      return;
+    }
 
     for (const entry of tracked.values()) {
       entry.matches = entry.matches.filter(
@@ -1256,30 +1300,43 @@
       tag === "INPUT" &&
       (el.type === "search" || text.trim().split(/\s+/).length <= 4);
 
-    chrome.runtime.sendMessage(
-      {
-        type: "CHECK_GRAMMAR",
-        text,
-        language: state.language,
-        isShortSearchInput,
-      },
-      (res) => {
-        if (chrome.runtime.lastError) return;
-        if (!el.isConnected || entry.requestSeq !== seq) return;
-        if (getElementText(el) !== text) return;
-        if (!res || !res.ok) return;
+    if (!isExtensionContextValid()) {
+      teardownInstance();
+      return;
+    }
 
-        entry.text = text;
-        entry.rawMatches = res.matches || [];
-        entry.matches = Utils.normalizeMatches(
-          entry.rawMatches,
+    try {
+      chrome.runtime.sendMessage(
+        {
+          type: "CHECK_GRAMMAR",
           text,
-          state.personalDictionary,
-          entry.ignoredKeys
-        );
-        renderAllHighlights();
-      }
-    );
+          language: state.language,
+          isShortSearchInput,
+        },
+        (res) => {
+          if (!isExtensionContextValid()) {
+            teardownInstance();
+            return;
+          }
+          if (chrome.runtime.lastError) return;
+          if (!el.isConnected || entry.requestSeq !== seq) return;
+          if (getElementText(el) !== text) return;
+          if (!res || !res.ok) return;
+
+          entry.text = text;
+          entry.rawMatches = res.matches || [];
+          entry.matches = Utils.normalizeMatches(
+            entry.rawMatches,
+            text,
+            state.personalDictionary,
+            entry.ignoredKeys
+          );
+          renderAllHighlights();
+        }
+      );
+    } catch {
+      teardownInstance();
+    }
   }
 
   function hitTest(x, y) {
@@ -1421,99 +1478,176 @@
     renderAllHighlights();
   }
 
-  function loadSettingsAndStart() {
-    chrome.storage.local.get(
-      [
-        "enabled",
-        "language",
-        "aiEnabled",
-        "geminiApiKey",
-        "disabledDomains",
-        "personalDictionary",
-      ],
-      (data) => {
-        if (typeof data.enabled === "boolean") state.enabled = data.enabled;
-        if (typeof data.language === "string") state.language = data.language;
-        if (typeof data.aiEnabled === "boolean") state.aiEnabled = data.aiEnabled;
-        state.hasApiKey = Boolean(
-          typeof data.geminiApiKey === "string" && data.geminiApiKey.trim()
-        );
-        if (Array.isArray(data.disabledDomains)) {
-          state.disabledDomains = new Set(data.disabledDomains);
-        }
-        if (Array.isArray(data.personalDictionary)) {
-          state.personalDictionary = new Set(
-            data.personalDictionary.map((w) => String(w).trim().toLowerCase())
-          );
-        }
+  function handleStorageChanged(changes, areaName) {
+    if (!isExtensionContextValid()) {
+      teardownInstance();
+      return;
+    }
+    if (areaName !== "local") return;
+    let shouldRecheck = false;
+    let shouldRenormalize = false;
 
-        const deepActive = getDeepActiveElement();
-        if (isSiteActive() && deepActive) {
-          const active = Utils.getEditableRoot(deepActive);
-          if (active) {
-            activateEditable(active, FOCUS_DEBOUNCE_MS);
+    if (changes.enabled) {
+      state.enabled = Boolean(changes.enabled.newValue);
+      shouldRecheck = true;
+    }
+    if (changes.language) {
+      state.language = changes.language.newValue || "en-US";
+      shouldRecheck = true;
+    }
+    if (changes.aiEnabled) {
+      state.aiEnabled = Boolean(changes.aiEnabled.newValue);
+      shouldRecheck = true;
+    }
+    if (changes.geminiApiKey) {
+      state.hasApiKey = Boolean(
+        typeof changes.geminiApiKey.newValue === "string" &&
+          changes.geminiApiKey.newValue.trim()
+      );
+      shouldRecheck = true;
+    }
+    if (changes.disabledDomains) {
+      state.disabledDomains = new Set(changes.disabledDomains.newValue || []);
+      shouldRecheck = true;
+    }
+    if (changes.personalDictionary) {
+      state.personalDictionary = new Set(
+        (changes.personalDictionary.newValue || []).map((w) =>
+          String(w).trim().toLowerCase()
+        )
+      );
+      shouldRenormalize = true;
+    }
+
+    if (!isSiteActive()) {
+      hideTooltip();
+      renderAllHighlights();
+      return;
+    }
+
+    if (shouldRecheck) {
+      for (const el of tracked.keys()) {
+        if (el.isConnected) scheduleCheck(el, 80);
+      }
+      const deepActive = getDeepActiveElement();
+      if (deepActive) {
+        const active = Utils.getEditableRoot(deepActive);
+        if (active) scheduleCheck(active, 80);
+      }
+    } else if (shouldRenormalize) {
+      renormalizeAllTracked();
+    }
+  }
+
+  function loadSettingsAndStart() {
+    if (!isExtensionContextValid()) {
+      teardownInstance();
+      return;
+    }
+
+    try {
+      chrome.storage.local.get(
+        [
+          "enabled",
+          "language",
+          "aiEnabled",
+          "geminiApiKey",
+          "disabledDomains",
+          "personalDictionary",
+        ],
+        (data) => {
+          if (!isExtensionContextValid()) {
+            teardownInstance();
+            return;
+          }
+          if (typeof data.enabled === "boolean") state.enabled = data.enabled;
+          if (typeof data.language === "string") state.language = data.language;
+          if (typeof data.aiEnabled === "boolean") state.aiEnabled = data.aiEnabled;
+          state.hasApiKey = Boolean(
+            typeof data.geminiApiKey === "string" && data.geminiApiKey.trim()
+          );
+          if (Array.isArray(data.disabledDomains)) {
+            state.disabledDomains = new Set(data.disabledDomains);
+          }
+          if (Array.isArray(data.personalDictionary)) {
+            state.personalDictionary = new Set(
+              data.personalDictionary.map((w) => String(w).trim().toLowerCase())
+            );
+          }
+
+          const deepActive = getDeepActiveElement();
+          if (isSiteActive() && deepActive) {
+            const active = Utils.getEditableRoot(deepActive);
+            if (active) {
+              activateEditable(active, FOCUS_DEBOUNCE_MS);
+            }
           }
         }
-      }
-    );
+      );
 
-    chrome.storage.onChanged.addListener((changes, areaName) => {
-      if (areaName !== "local") return;
-      let shouldRecheck = false;
-      let shouldRenormalize = false;
-
-      if (changes.enabled) {
-        state.enabled = Boolean(changes.enabled.newValue);
-        shouldRecheck = true;
-      }
-      if (changes.language) {
-        state.language = changes.language.newValue || "en-US";
-        shouldRecheck = true;
-      }
-      if (changes.aiEnabled) {
-        state.aiEnabled = Boolean(changes.aiEnabled.newValue);
-        shouldRecheck = true;
-      }
-      if (changes.geminiApiKey) {
-        state.hasApiKey = Boolean(
-          typeof changes.geminiApiKey.newValue === "string" &&
-            changes.geminiApiKey.newValue.trim()
-        );
-        shouldRecheck = true;
-      }
-      if (changes.disabledDomains) {
-        state.disabledDomains = new Set(changes.disabledDomains.newValue || []);
-        shouldRecheck = true;
-      }
-      if (changes.personalDictionary) {
-        state.personalDictionary = new Set(
-          (changes.personalDictionary.newValue || []).map((w) =>
-            String(w).trim().toLowerCase()
-          )
-        );
-        shouldRenormalize = true;
-      }
-
-      if (!isSiteActive()) {
-        hideTooltip();
-        renderAllHighlights();
-        return;
-      }
-
-      if (shouldRecheck) {
-        for (const el of tracked.keys()) {
-          if (el.isConnected) scheduleCheck(el, 80);
-        }
-        const deepActive = getDeepActiveElement();
-        if (deepActive) {
-          const active = Utils.getEditableRoot(deepActive);
-          if (active) scheduleCheck(active, 80);
-        }
-      } else if (shouldRenormalize) {
-        renormalizeAllTracked();
-      }
-    });
+      chrome.storage.onChanged.addListener(handleStorageChanged);
+    } catch {
+      teardownInstance();
+    }
   }
+
+  function teardownInstance() {
+    clearHideTimer();
+    if (repositionRaf) {
+      window.cancelAnimationFrame(repositionRaf);
+      repositionRaf = null;
+    }
+    if (mouseRaf) {
+      window.cancelAnimationFrame(mouseRaf);
+      mouseRaf = null;
+    }
+    for (const entry of tracked.values()) {
+      if (entry.debounceTimer) clearTimeout(entry.debounceTimer);
+    }
+    tracked.clear();
+    activeTooltip = null;
+
+    if (activeEditorObserver) {
+      activeEditorObserver.disconnect();
+      activeEditorObserver = null;
+    }
+    observedEl = null;
+
+    document.removeEventListener("focusin", handleFocusIn, true);
+    document.removeEventListener("input", handleInput, true);
+    document.removeEventListener("keyup", handleKeyUp, true);
+    document.removeEventListener("paste", handlePasteCut, true);
+    document.removeEventListener("cut", handlePasteCut, true);
+    document.removeEventListener("mouseup", handlePointerUp, true);
+    document.removeEventListener("mousemove", handleMouseMove, { passive: true });
+    window.removeEventListener("scroll", scheduleReposition, true);
+    window.removeEventListener("resize", scheduleReposition, { passive: true });
+
+    try {
+      if (chrome?.storage?.onChanged) {
+        chrome.storage.onChanged.removeListener(handleStorageChanged);
+      }
+    } catch {
+      // Extension context already invalidated
+    }
+
+    if (shadowHost && shadowHost.isConnected) {
+      shadowHost.remove();
+    }
+    if (mirrorDiv && mirrorDiv.isConnected) {
+      mirrorDiv.remove();
+    }
+    shadowHost = null;
+    shadowRoot = null;
+    highlightsLayer = null;
+    tooltipEl = null;
+    mirrorDiv = null;
+
+    window.__rightGrammerInjected = false;
+    window.__rightGrammerTeardown = null;
+  }
+
+  window.__rightGrammerTeardown = teardownInstance;
 
   document.addEventListener("focusin", handleFocusIn, true);
   document.addEventListener("input", handleInput, true);
