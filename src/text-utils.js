@@ -78,14 +78,28 @@
 
   function isElementContentEditable(el) {
     if (!el || el.nodeType !== 1) return false;
-    if (el.isContentEditable) return true;
     if (typeof el.getAttribute === "function") {
       const attr = el.getAttribute("contenteditable");
       if (attr !== null) {
         return EDITABLE_CE_VALUES.has(String(attr).trim().toLowerCase());
       }
+      if (
+        el.getAttribute("g_editable") === "true" ||
+        el.getAttribute("data-lexical-editor") === "true"
+      ) {
+        return true;
+      }
     }
+    if (el.isContentEditable) return true;
     return false;
+  }
+
+  function hasMeaningfulText(text) {
+    if (typeof text !== "string" || !text) return false;
+    const stripped = text
+      .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, "")
+      .trim();
+    return stripped.length > 0;
   }
 
   /**
@@ -475,6 +489,15 @@
       const tag = (node.tagName || "").toUpperCase();
       if (SKIPPED_TAGS.has(tag)) return;
 
+      if (node !== rootEl && typeof node.getAttribute === "function") {
+        if (
+          node.getAttribute("contenteditable") === "false" ||
+          node.getAttribute("aria-hidden") === "true"
+        ) {
+          return;
+        }
+      }
+
       if (tag === "BR") {
         text += "\n";
         return;
@@ -594,6 +617,7 @@
     SKIPPED_AUTOCOMPLETE,
     closestAcrossShadow,
     getEditableRoot,
+    hasMeaningfulText,
     stripEdgePunctuation,
     shouldLookupDefinition,
     makeIgnoreKey,

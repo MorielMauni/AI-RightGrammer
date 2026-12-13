@@ -163,6 +163,12 @@
             url.hostname
           ) {
             currentHostname = url.hostname;
+            if (tab.id) {
+              chrome.runtime.sendMessage(
+                { type: "ENSURE_TAB_INJECTED", tabId: tab.id },
+                () => void chrome.runtime.lastError
+              );
+            }
           }
         } catch {
           currentHostname = null;

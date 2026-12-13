@@ -5,9 +5,11 @@
   "description": "Checks grammar and spelling as you type, highlights mistakes in red, explains words on hover, and fixes them in one click.",
   "permissions": [
     "storage",
-    "activeTab"
+    "activeTab",
+    "scripting"
   ],
   "host_permissions": [
+    "<all_urls>",
     "https://api.languagetool.org/*",
     "https://api.dictionaryapi.dev/*",
     "https://he.wiktionary.org/*",

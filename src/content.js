@@ -76,7 +76,8 @@
 
   let activeEditorObserver = null;
   let observedEl = null;
-  let lastObservedText = "";
+  let selectionRaf = null;
+  let beforeInputRaf = null;
 
   const NAVIGATION_KEYS = new Set([
     "Shift",
@@ -187,26 +188,9 @@
     const tag = (el.tagName || "").toUpperCase();
     if (tag === "INPUT" || tag === "TEXTAREA") return;
 
-    lastObservedText = getElementText(el);
     activeEditorObserver = new MutationObserver(() => {
       if (!isSiteActive() || !el.isConnected) return;
-      const currentText = getElementText(el);
-      if (currentText === lastObservedText) return;
-      lastObservedText = currentText;
-
-      const entry = getOrCreateEntry(el);
-      entry.matches = Utils.reconcileMatchesWithNewText(
-        entry.text,
-        currentText,
-        entry.matches
-      );
-      entry.text = currentText;
-      if (activeTooltip && activeTooltip.element === el) {
-        hideTooltip();
-      } else {
-        renderAllHighlights();
-      }
-      scheduleCheck(el, getDebounceMs(currentText));
+      onEditableActivity(el);
     });
 
     activeEditorObserver.observe(el, {
@@ -228,7 +212,7 @@
       "width: 0 !important",
       "height: 0 !important",
       "overflow: visible !important",
-      "z-index: 2147483646 !important",
+      "z-index: 2147483647 !important",
       "pointer-events: none !important",
     ].join("; ");
 
@@ -646,14 +630,60 @@
     return results;
   }
 
+  function getClippingBoxForElement(el) {
+    let box = {
+      left: 0,
+      top: 0,
+      right: window.innerWidth,
+      bottom: window.innerHeight,
+    };
+
+    const elRect = el.getBoundingClientRect();
+    if (elRect.width < 2 || elRect.height < 2) return null;
+
+    // Pad by 2px so single-line chat bars (e.g. WhatsApp Web) don't clip bottom underlines
+    box = {
+      left: Math.max(box.left, elRect.left - 2),
+      top: Math.max(box.top, elRect.top - 2),
+      right: Math.min(box.right, elRect.right + 2),
+      bottom: Math.min(box.bottom, elRect.bottom + 2),
+    };
+
+    let curr = el.parentElement;
+    while (curr && curr !== document.documentElement) {
+      const cs = window.getComputedStyle(curr);
+      if (
+        cs.overflowX !== "visible" ||
+        cs.overflowY !== "visible"
+      ) {
+        const r = curr.getBoundingClientRect();
+        box = {
+          left: Math.max(box.left, r.left),
+          top: Math.max(box.top, r.top),
+          right: Math.min(box.right, r.right),
+          bottom: Math.min(box.bottom, r.bottom),
+        };
+      }
+      if (curr.parentElement) {
+        curr = curr.parentElement;
+      } else {
+        const rootNode =
+          typeof curr.getRootNode === "function" ? curr.getRootNode() : null;
+        curr = rootNode && rootNode.host ? rootNode.host : null;
+      }
+    }
+
+    return box.right > box.left && box.bottom > box.top ? box : null;
+  }
+
   function measureContentEditableRects(el, matches) {
     if (!matches.length) return [];
 
     const cs = window.getComputedStyle(el);
     if (cs.display === "none" || cs.visibility === "hidden") return [];
 
-    const elBox = el.getBoundingClientRect();
-    if (elBox.width < 2 || elBox.height < 2) return [];
+    const elBox = getClippingBoxForElement(el);
+    if (!elBox) return [];
 
     const { segments } = Utils.buildTextMap(el);
     if (!segments.length) return [];
@@ -828,8 +858,17 @@
     }
 
     dictBox.hidden = false;
-    dictBox.innerHTML = `<div class="rg-dict-head"><span class="rg-dict-word"></span></div><div class="rg-dict-def">Looking up meaning…</div>`;
-    dictBox.querySelector(".rg-dict-word").textContent = word;
+    const head = document.createElement("div");
+    head.className = "rg-dict-head";
+    const wordSpan = document.createElement("span");
+    wordSpan.className = "rg-dict-word";
+    wordSpan.textContent = word;
+    head.appendChild(wordSpan);
+
+    const loadingDef = document.createElement("div");
+    loadingDef.className = "rg-dict-def";
+    loadingDef.textContent = "Looking up meaning…";
+    dictBox.replaceChildren(head, loadingDef);
 
     if (!isExtensionContextValid()) {
       dictBox.hidden = true;
@@ -1209,6 +1248,38 @@
 
       let afterText = Utils.buildTextMap(el).text;
       if (!inserted || afterText === text) {
+        // Re-select range and dispatch ClipboardEvent("paste") for Lexical (WhatsApp Web / Meta)
+        if (sel) {
+          if (typeof sel.setBaseAndExtent === "function") {
+            sel.setBaseAndExtent(
+              pts.startNode,
+              pts.startOffset,
+              pts.endNode,
+              pts.endOffset
+            );
+          } else {
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+        }
+        try {
+          const dt = new DataTransfer();
+          dt.setData("text/plain", replacement);
+          el.dispatchEvent(
+            new ClipboardEvent("paste", {
+              clipboardData: dt,
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+            })
+          );
+          afterText = Utils.buildTextMap(el).text;
+        } catch {
+          // DataTransfer / ClipboardEvent unsupported in some contexts
+        }
+      }
+
+      if (afterText === text) {
         el.dispatchEvent(
           new InputEvent("beforeinput", {
             bubbles: true,
@@ -1241,10 +1312,11 @@
         );
       }
 
-      lastObservedText = Utils.buildTextMap(el).text;
+      const finalText = Utils.buildTextMap(el).text;
       const entry = tracked.get(el);
       if (entry) {
-        entry.text = lastObservedText;
+        entry.text = finalText;
+        entry.checkedText = finalText;
         entry.matches = Utils.shiftMatchesAfterEdit(
           entry.matches,
           offset,
@@ -1307,6 +1379,7 @@
     if (!entry) {
       entry = {
         text: "",
+        checkedText: "",
         rawMatches: [],
         matches: [],
         ignoredKeys: new Set(),
@@ -1336,8 +1409,9 @@
     const entry = getOrCreateEntry(el);
     const text = getElementText(el);
 
-    if (!text.trim()) {
+    if (!Utils.hasMeaningfulText(text)) {
       entry.text = text;
+      entry.checkedText = text;
       entry.rawMatches = [];
       entry.matches = [];
       entry.rects = [];
@@ -1375,6 +1449,7 @@
           if (!res || !res.ok) return;
 
           entry.text = text;
+          entry.checkedText = text;
           entry.rawMatches = res.matches || [];
           entry.matches = Utils.normalizeMatches(
             entry.rawMatches,
@@ -1470,15 +1545,54 @@
     });
   }
 
-  function activateEditable(root, delayMs) {
-    if (!root || !isSiteActive()) return;
+  function onEditableActivity(root, explicitDelayMs) {
+    if (!root || !root.isConnected || !isSiteActive()) return;
     ensureOverlayMount(root);
     attachEditorObserver(root);
-    const text = getElementText(root);
-    const entry = tracked.get(root);
-    if (text.trim() && (!entry || entry.text !== text)) {
-      scheduleCheck(root, delayMs);
+
+    const currentText = getElementText(root);
+    const entry = getOrCreateEntry(root);
+
+    if (!Utils.hasMeaningfulText(currentText)) {
+      entry.text = currentText;
+      entry.checkedText = currentText;
+      entry.rawMatches = [];
+      entry.matches = [];
+      entry.rects = [];
+      if (activeTooltip && activeTooltip.element === root) {
+        hideTooltip();
+      } else {
+        renderAllHighlights();
+      }
+      return;
     }
+
+    if (currentText !== entry.text) {
+      entry.matches = Utils.reconcileMatchesWithNewText(
+        entry.text,
+        currentText,
+        entry.matches
+      );
+      entry.text = currentText;
+      if (activeTooltip && activeTooltip.element === root) {
+        hideTooltip();
+      } else {
+        renderAllHighlights();
+      }
+    }
+
+    if (currentText !== entry.checkedText) {
+      scheduleCheck(
+        root,
+        typeof explicitDelayMs === "number"
+          ? explicitDelayMs
+          : getDebounceMs(currentText)
+      );
+    }
+  }
+
+  function activateEditable(root, delayMs) {
+    onEditableActivity(root, delayMs);
   }
 
   function handleFocusIn(e) {
@@ -1497,56 +1611,39 @@
     }
   }
 
-  function handleInput(e) {
+  function handleBeforeInput(e) {
     if (!isSiteActive()) return;
     const root = Utils.getEditableRoot(getDeepEventTarget(e));
     if (!root) return;
+    if (beforeInputRaf) window.cancelAnimationFrame(beforeInputRaf);
+    beforeInputRaf = window.requestAnimationFrame(() => {
+      beforeInputRaf = null;
+      onEditableActivity(root);
+    });
+  }
 
-    ensureOverlayMount(root);
-    attachEditorObserver(root);
-    const currentText = getElementText(root);
-    lastObservedText = currentText;
-
-    const entry = getOrCreateEntry(root);
-    entry.matches = Utils.reconcileMatchesWithNewText(
-      entry.text,
-      currentText,
-      entry.matches
-    );
-    entry.text = currentText;
-
-    if (activeTooltip && activeTooltip.element === root) {
-      hideTooltip();
-    } else {
-      renderAllHighlights();
+  function handleInput(e) {
+    if (!isSiteActive()) return;
+    const root = Utils.getEditableRoot(getDeepEventTarget(e));
+    if (root) {
+      onEditableActivity(root);
     }
-
-    scheduleCheck(root, getDebounceMs(currentText));
   }
 
   function handleKeyUp(e) {
     if (!isSiteActive()) return;
     if (e.key && NAVIGATION_KEYS.has(e.key)) return;
     const root = Utils.getEditableRoot(getDeepEventTarget(e));
-    if (!root) return;
+    if (root) {
+      onEditableActivity(root);
+    }
+  }
 
-    attachEditorObserver(root);
-    const currentText = getElementText(root);
-    const entry = getOrCreateEntry(root);
-    if (currentText !== entry.text && currentText !== lastObservedText) {
-      lastObservedText = currentText;
-      entry.matches = Utils.reconcileMatchesWithNewText(
-        entry.text,
-        currentText,
-        entry.matches
-      );
-      entry.text = currentText;
-      if (activeTooltip && activeTooltip.element === root) {
-        hideTooltip();
-      } else {
-        renderAllHighlights();
-      }
-      scheduleCheck(root, getDebounceMs(currentText));
+  function handleCompositionEnd(e) {
+    if (!isSiteActive()) return;
+    const root = Utils.getEditableRoot(getDeepEventTarget(e));
+    if (root) {
+      onEditableActivity(root);
     }
   }
 
@@ -1557,13 +1654,58 @@
     attachEditorObserver(root);
     setTimeout(() => {
       if (!root.isConnected || !isSiteActive()) return;
-      lastObservedText = getElementText(root);
-      const entry = getOrCreateEntry(root);
-      entry.matches = [];
-      entry.rects = [];
-      renderAllHighlights();
-      scheduleCheck(root, 250);
+      onEditableActivity(root, 250);
     }, 30);
+  }
+
+  function handleSelectionChange() {
+    if (!isSiteActive() || selectionRaf) return;
+    selectionRaf = window.requestAnimationFrame(() => {
+      selectionRaf = null;
+      if (!isSiteActive()) return;
+      const deepActive = getDeepActiveElement();
+      let root = deepActive ? Utils.getEditableRoot(deepActive) : null;
+      if (!root) {
+        const sel = window.getSelection();
+        if (sel && sel.anchorNode) {
+          root = Utils.getEditableRoot(sel.anchorNode);
+        }
+      }
+      if (root) {
+        onEditableActivity(root, FOCUS_DEBOUNCE_MS);
+      }
+    });
+  }
+
+  function scanVisibleEditables() {
+    if (!isSiteActive()) return;
+    const SELECTOR =
+      'textarea, input, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [role="textbox"], [g_editable="true"], [data-lexical-editor="true"]';
+    const seenRoots = new Set();
+
+    function collectFromRoot(container) {
+      if (!container || typeof container.querySelectorAll !== "function") return;
+      const candidates = container.querySelectorAll(SELECTOR);
+      for (let i = 0; i < candidates.length && seenRoots.size < 8; i++) {
+        const root = Utils.getEditableRoot(candidates[i]);
+        if (!root || seenRoots.has(root)) continue;
+        const rect = root.getBoundingClientRect();
+        if (rect.width < 20 || rect.height < 14) continue;
+        if (Utils.hasMeaningfulText(getElementText(root))) {
+          seenRoots.add(root);
+          activateEditable(root, FOCUS_DEBOUNCE_MS);
+        }
+      }
+    }
+
+    collectFromRoot(document);
+    // Check top-level shadow hosts (e.g. LinkedIn #interop-outlet)
+    const allEls = document.querySelectorAll("*");
+    for (let i = 0; i < allEls.length && seenRoots.size < 8; i++) {
+      if (allEls[i].shadowRoot) {
+        collectFromRoot(allEls[i].shadowRoot);
+      }
+    }
   }
 
   function renormalizeAllTracked() {
@@ -1683,6 +1825,7 @@
               activateEditable(active, FOCUS_DEBOUNCE_MS);
             }
           }
+          scanVisibleEditables();
         }
       );
 
@@ -1703,6 +1846,14 @@
       window.cancelAnimationFrame(mouseRaf);
       mouseRaf = null;
     }
+    if (selectionRaf) {
+      window.cancelAnimationFrame(selectionRaf);
+      selectionRaf = null;
+    }
+    if (beforeInputRaf) {
+      window.cancelAnimationFrame(beforeInputRaf);
+      beforeInputRaf = null;
+    }
     for (const entry of tracked.values()) {
       if (entry.debounceTimer) clearTimeout(entry.debounceTimer);
     }
@@ -1716,11 +1867,15 @@
     observedEl = null;
 
     document.removeEventListener("focusin", handleFocusIn, true);
+    document.removeEventListener("beforeinput", handleBeforeInput, true);
     document.removeEventListener("input", handleInput, true);
     document.removeEventListener("keyup", handleKeyUp, true);
+    document.removeEventListener("compositionend", handleCompositionEnd, true);
     document.removeEventListener("paste", handlePasteCut, true);
     document.removeEventListener("cut", handlePasteCut, true);
     document.removeEventListener("mouseup", handlePointerUp, true);
+    document.removeEventListener("click", handlePointerUp, true);
+    document.removeEventListener("selectionchange", handleSelectionChange, true);
     document.removeEventListener("mousemove", handleMouseMove, { passive: true });
     window.removeEventListener("scroll", scheduleReposition, true);
     window.removeEventListener("resize", scheduleReposition, { passive: true });
@@ -1752,11 +1907,15 @@
   window.__rightGrammerTeardown = teardownInstance;
 
   document.addEventListener("focusin", handleFocusIn, true);
+  document.addEventListener("beforeinput", handleBeforeInput, true);
   document.addEventListener("input", handleInput, true);
   document.addEventListener("keyup", handleKeyUp, true);
+  document.addEventListener("compositionend", handleCompositionEnd, true);
   document.addEventListener("paste", handlePasteCut, true);
   document.addEventListener("cut", handlePasteCut, true);
   document.addEventListener("mouseup", handlePointerUp, true);
+  document.addEventListener("click", handlePointerUp, true);
+  document.addEventListener("selectionchange", handleSelectionChange, true);
   document.addEventListener("mousemove", handleMouseMove, { passive: true });
   window.addEventListener("scroll", scheduleReposition, true);
   window.addEventListener("resize", scheduleReposition, { passive: true });

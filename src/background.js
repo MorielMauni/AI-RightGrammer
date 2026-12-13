@@ -73,10 +73,36 @@ function truncateAtWordBoundary(text, maxLen) {
   return lastSpace > 0 ? slice.slice(0, lastSpace) : slice;
 }
 
+async function injectIntoTab(tabId) {
+  if (!tabId || !chrome.scripting) return;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      files: ["src/text-utils.js", "src/content.js"],
+    });
+  } catch {
+    // Ignore restricted chrome://, edge://, or Chrome Web Store pages
+  }
+}
+
+async function injectIntoAllOpenTabs() {
+  if (!chrome.tabs || !chrome.scripting) return;
+  try {
+    const tabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
+    for (let i = 0; i < tabs.length; i++) {
+      if (tabs[i] && tabs[i].id) {
+        injectIntoTab(tabs[i].id);
+      }
+    }
+  } catch {
+    // Ignore query failures
+  }
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
   const defaults = {
     enabled: true,
-    language: "en-US",
+    language: "auto",
     aiEnabled: true,
     geminiApiKey: "",
     disabledDomains: [],
@@ -92,6 +118,11 @@ chrome.runtime.onInstalled.addListener(async () => {
   if (Object.keys(toSet).length > 0) {
     await chrome.storage.local.set(toSet);
   }
+  injectIntoAllOpenTabs();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  injectIntoAllOpenTabs();
 });
 
 async function discoverRankedFlashModels(apiKey, excludedSet) {
@@ -183,7 +214,8 @@ async function tryGeminiModel(model, apiKey, systemInstruction, userText, option
   // Retry once with basic generationConfig if model rejected thinkingConfig or responseSchema
   if (
     first.status === 400 &&
-    /thinkingConfig|thinkingLevel|responseSchema|response_schema/i.test(first.error || "")
+    (options.useSchema || options.useThinkingConfig !== false) &&
+    !/API_KEY_INVALID|API key not valid/i.test(first.error || "")
   ) {
     const basicPayload = buildGeminiPayload(model, systemInstruction, userText, {
       useSchema: false,
@@ -396,6 +428,26 @@ async function checkWithAiSentences(text, language, isShortSearchInput) {
     }
   }
 
+  // Supplement AI mode with local Hspell for any uncovered Hebrew typos (e.g. pure gibberish)
+  if (HAS_HEBREW_RE.test(text)) {
+    try {
+      const checker = await getHebrewChecker();
+      const heMatches = checker.checkText(text);
+      for (let i = 0; i < heMatches.length; i++) {
+        const hm = heMatches[i];
+        const hmEnd = hm.offset + hm.length;
+        const overlapsAi = allMatches.some(
+          (am) => hmEnd > am.offset && hm.offset < am.offset + am.length
+        );
+        if (!overlapsAi) {
+          allMatches.push(hm);
+        }
+      }
+    } catch {
+      // Ignore dictionary load errors if any
+    }
+  }
+
   return { ok: true, matches: allMatches, mode: "ai" };
 }
 
@@ -474,7 +526,8 @@ async function handleCheckGrammar(payload) {
       return { ok: true, ...result };
     }
 
-    if (language === "auto" && hasHebrew) {
+    // Always check Hebrew script regardless of selected language (even if en-US is selected)
+    if (hasHebrew) {
       const hasOtherLetters = HAS_NON_HEBREW_LETTERS_RE.test(text);
       const checkerPromise = getHebrewChecker().then((c) => c.checkText(text));
 
@@ -491,7 +544,7 @@ async function handleCheckGrammar(payload) {
       const maskedText = text.replace(/[\u0590-\u05FF]/g, " ");
       const [heMatches, ltRes] = await Promise.all([
         checkerPromise,
-        fetchLanguageTool(maskedText, "auto").catch(() => ({
+        fetchLanguageTool(maskedText, language).catch(() => ({
           ok: false,
           matches: [],
         })),
@@ -668,6 +721,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === "TEST_GEMINI_KEY") {
     handleTestGeminiKey(message).then(sendResponse);
+    return true;
+  }
+
+  if (message.type === "ENSURE_TAB_INJECTED") {
+    injectIntoTab(message.tabId).then(() => sendResponse({ ok: true }));
     return true;
   }
 

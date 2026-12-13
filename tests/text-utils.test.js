@@ -315,3 +315,50 @@ test("shouldLookupDefinition skips acronyms, contractions, and single-char words
   assert.equal(Utils.shouldLookupDefinition("test,"), true);
   assert.equal(Utils.shouldLookupDefinition("שלום"), true);
 });
+
+test("hasMeaningfulText ignores zero-width spaces and whitespace", () => {
+  assert.equal(Utils.hasMeaningfulText(""), false);
+  assert.equal(Utils.hasMeaningfulText("   \n\t "), false);
+  assert.equal(Utils.hasMeaningfulText("\u200B\u200F\uFEFF "), false);
+  assert.equal(Utils.hasMeaningfulText("\u200Bבדיקע"), true);
+  assert.equal(Utils.hasMeaningfulText("hello"), true);
+});
+
+test("buildTextMap skips contenteditable=false and aria-hidden=true children", () => {
+  const pill = {
+    nodeType: 1,
+    tagName: "SPAN",
+    getAttribute: (k) => (k === "contenteditable" ? "false" : null),
+    childNodes: [makeTextNode("@Mention")],
+  };
+  const hiddenBadge = {
+    nodeType: 1,
+    tagName: "SPAN",
+    getAttribute: (k) => (k === "aria-hidden" ? "true" : null),
+    childNodes: [makeTextNode("99")],
+  };
+  const root = makeElementNode("DIV", [
+    makeTextNode("Hello "),
+    pill,
+    hiddenBadge,
+    makeTextNode("world"),
+  ]);
+  const { text } = Utils.buildTextMap(root);
+  assert.equal(text, "Hello world");
+});
+
+test("getEditableRoot recognizes Gmail g_editable and WhatsApp data-lexical-editor", () => {
+  const gmailBox = {
+    nodeType: 1,
+    tagName: "DIV",
+    getAttribute: (k) => (k === "g_editable" ? "true" : null),
+  };
+  assert.equal(Utils.getEditableRoot(gmailBox), gmailBox);
+
+  const lexicalBox = {
+    nodeType: 1,
+    tagName: "DIV",
+    getAttribute: (k) => (k === "data-lexical-editor" ? "true" : null),
+  };
+  assert.equal(Utils.getEditableRoot(lexicalBox), lexicalBox);
+});
